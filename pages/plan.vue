@@ -1,0 +1,532 @@
+<script setup lang="ts">
+import {
+  CalendarCheck2,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
+  Gift,
+  MessageCircle,
+  Pencil,
+  Plus,
+  Trash2,
+  TrendingUp,
+  Wallet,
+} from 'lucide-vue-next'
+import type { PlannedExpense, PlannedIncome, PlannedPriority } from '~/types/finance'
+import { computeDebtObligations } from '~/utils/debtObligations'
+import { computeIncomeWindowMath } from '~/utils/financeWindow'
+import { formatDateUk, formatMoney } from '~/utils/format'
+import { PLANNED_PRIORITIES } from '~/utils/priorities'
+
+const store = useFinanceStore()
+const { toUah } = useRates()
+const { askFromAnywhere } = useAiChat()
+
+const selectedMonth = ref<string>(new Date().toISOString().slice(0, 7))
+const expenseModalOpen = ref(false)
+const editingExpense = ref<PlannedExpense | null>(null)
+const defaultPriority = ref<PlannedPriority>('very_important')
+
+const incomeModalOpen = ref(false)
+const editingIncome = ref<PlannedIncome | null>(null)
+const incomesCollapsed = ref(false)
+
+const collapsed = reactive<Record<PlannedPriority, boolean>>({
+  critical: false,
+  very_important: false,
+  important: false,
+  optional: false,
+  want: false,
+})
+
+function shiftMonth(delta: number) {
+  const [y, m] = selectedMonth.value.split('-').map(Number)
+  const d = new Date(y, m - 1 + delta, 1)
+  selectedMonth.value = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
+}
+
+const monthLabel = computed(() => {
+  const [y, m] = selectedMonth.value.split('-').map(Number)
+  return new Intl.DateTimeFormat('uk-UA', { month: 'long', year: 'numeric' }).format(new Date(y, m - 1, 1))
+})
+
+const monthIncomes = computed(() =>
+  store.plannedIncomes.value
+    .filter(inc => inc.expected_date.startsWith(selectedMonth.value))
+    .slice()
+    .sort((a, b) => a.expected_date.localeCompare(b.expected_date)),
+)
+
+const unreceivedGuaranteedIncomes = computed(() =>
+  monthIncomes.value.filter(inc => !inc.is_received && inc.certainty === 'guaranteed'),
+)
+
+const unreceivedGuaranteedUah = computed(() =>
+  Math.round(unreceivedGuaranteedIncomes.value.reduce((s, i) => s + toUah(i.amount, i.currency), 0)),
+)
+
+const unreceivedExpectedUah = computed(() =>
+  Math.round(
+    monthIncomes.value
+      .filter(inc => !inc.is_received && inc.certainty === 'expected')
+      .reduce((s, i) => s + toUah(i.amount, i.currency), 0),
+  ),
+)
+
+const nextGuaranteedIncome = computed(() => {
+  const todayIso = new Date().toISOString().slice(0, 10)
+  return (
+    unreceivedGuaranteedIncomes.value.find(i => i.expected_date >= todayIso)
+    || unreceivedGuaranteedIncomes.value[0]
+    || null
+  )
+})
+
+const monthItems = computed(() =>
+  store.plannedExpenses.value.filter(p => p.month === selectedMonth.value),
+)
+
+const grouped = computed(() =>
+  PLANNED_PRIORITIES.map((meta) => {
+    const items = monthItems.value.filter(i => i.priority === meta.key)
+    const totalUah = items.reduce((s, i) => s + toUah(i.amount, i.currency), 0)
+    const unpaidUah = items.filter(i => !i.is_paid).reduce((s, i) => s + toUah(i.amount, i.currency), 0)
+    return {
+      meta,
+      items,
+      totalUah,
+      unpaidUah,
+    }
+  }),
+)
+
+const unpaidByKey = computed(() => {
+  const map: Record<PlannedPriority, number> = {
+    critical: 0,
+    very_important: 0,
+    important: 0,
+    optional: 0,
+    want: 0,
+  }
+  for (const g of grouped.value) {
+    map[g.meta.key] = g.unpaidUah
+  }
+  return map
+})
+
+const unpaidRequiredUah = computed(() =>
+  unpaidByKey.value.critical + unpaidByKey.value.very_important + unpaidByKey.value.important,
+)
+
+const unpaidOptionalUah = computed(() => unpaidByKey.value.optional)
+const unpaidWantUah = computed(() => unpaidByKey.value.want)
+
+const ownCashUah = computed(() =>
+  Math.round(store.accounts.value.reduce((s, a) => s + toUah(Math.max(0, a.balance), a.currency), 0)),
+)
+
+const baseLivingUah = computed(() => Number(store.settings.value.monthly_budget_uah || 15000))
+
+const holidayReserveUah = computed(() => {
+  const custom = Math.max(0, Number(store.settings.value.holiday_reserve_uah || 0))
+  if (custom > 0) return Math.round(custom)
+  const monthNum = Number(selectedMonth.value.slice(5, 7))
+  return monthNum === 12 ? Math.round(baseLivingUah.value * 0.25) : 0
+})
+
+const monthObligations = computed(() =>
+  computeDebtObligations({
+    accounts: store.accounts.value,
+    installments: store.installments.value,
+    recurringBills: store.recurringBills.value,
+    plannedExpenses: store.plannedExpenses.value,
+    toUah,
+  }),
+)
+
+const windowMath = computed(() => {
+  const now = new Date()
+  const [y, m] = selectedMonth.value.split('-').map(Number)
+  const nowMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`
+  const refDate = selectedMonth.value === nowMonth ? now : new Date(y, m - 1, 1)
+
+  const nextInc = nextGuaranteedIncome.value
+    ? {
+        title: nextGuaranteedIncome.value.title,
+        amountUah: Math.round(toUah(nextGuaranteedIncome.value.amount, nextGuaranteedIncome.value.currency)),
+        expectedDate: nextGuaranteedIncome.value.expected_date.slice(0, 10),
+      }
+    : null
+
+  return computeIncomeWindowMath({
+    currentOwnCash: ownCashUah.value,
+    monthlyLivingBudget: baseLivingUah.value + holidayReserveUah.value,
+    nextIncome: nextInc,
+    upcomingGuaranteedIncomeUah: unreceivedGuaranteedUah.value,
+    unpaidDeadlines: monthObligations.value.deadlines
+      .filter(d => !d.isPaid)
+      .map(d => ({
+        title: d.title,
+        dueDateIso: d.dueDateIso,
+        dueDateLabel: d.dueDateLabel,
+        amountUah: d.amountUah,
+        source: d.source,
+      })),
+    mandatoryRemainingThisMonthUah: monthObligations.value.mandatoryRemainingThisMonthUah,
+    unpaidNonCriticalRequiredUah: unpaidByKey.value.very_important + unpaidByKey.value.important,
+    refDate,
+  })
+})
+
+// Stage 1: Free cash available RIGHT NOW (unified "Window Until Next Income")
+const currentFreeCashUah = computed(() => windowMath.value.freeCashUntilIncome)
+
+// Stage 2: End-of-month forecast after all unreceived GUARANTEED incomes & required plans
+const projectedFreeCashUah = computed(() => windowMath.value.projectedFreeCashEndOfMonth)
+
+function openAddExpense(priority: PlannedPriority = 'very_important') {
+  editingExpense.value = null
+  defaultPriority.value = priority
+  expenseModalOpen.value = true
+}
+
+function openEditExpense(item: PlannedExpense) {
+  editingExpense.value = item
+  expenseModalOpen.value = true
+}
+
+function openAddIncome() {
+  editingIncome.value = null
+  incomeModalOpen.value = true
+}
+
+function openEditIncome(inc: PlannedIncome) {
+  editingIncome.value = inc
+  incomeModalOpen.value = true
+}
+</script>
+
+<template>
+  <div class="space-y-4">
+    <!-- Header + Month Switcher -->
+    <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+      <div>
+        <h1 class="text-xl sm:text-2xl font-bold tracking-tight">План доходів і витрат</h1>
+        <p class="text-xs text-slate-500 dark:text-zinc-400">
+          Враховує майбутні надходження та 5 рівнів пріоритетів · 🔴🟠🟡 резервують кошти, ⚪💜 — черга із залишку
+        </p>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-2">
+        <div class="inline-flex items-center rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900">
+          <button type="button" class="p-2 text-slate-500 hover:text-slate-900 dark:hover:text-white" @click="shiftMonth(-1)">
+            <ChevronLeft class="w-4 h-4" />
+          </button>
+          <span class="px-2.5 text-xs font-semibold capitalize min-w-[116px] text-center">{{ monthLabel }}</span>
+          <button type="button" class="p-2 text-slate-500 hover:text-slate-900 dark:hover:text-white" @click="shiftMonth(1)">
+            <ChevronRight class="w-4 h-4" />
+          </button>
+        </div>
+
+        <NuxtLink to="/wishlist" class="btn-secondary text-xs py-2">
+          <Gift class="w-3.5 h-3.5 text-purple-500" />
+          <span>Віш-ліст</span>
+        </NuxtLink>
+
+        <button type="button" class="btn-secondary text-xs py-2" @click="openAddIncome">
+          <Plus class="w-3.5 h-3.5 text-emerald-500" />
+          <span>Дохід</span>
+        </button>
+
+        <button type="button" class="btn-primary text-xs py-2" @click="openAddExpense()">
+          <Plus class="w-4 h-4" />
+          <span>Витрата</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- Two Key Top Indicators: Current Free Cash vs End-of-Month Forecast -->
+    <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+      <div class="card-surface p-4 flex flex-col justify-between gap-2">
+        <div class="flex items-start justify-between gap-2">
+          <div>
+            <div class="text-xs font-medium text-slate-500 dark:text-zinc-400 flex items-center gap-1.5">
+              <Wallet class="w-3.5 h-3.5 text-emerald-500" />
+              <span>Вільно прямо зараз</span>
+            </div>
+            <div class="text-2xl font-bold mt-1 tabular-nums text-emerald-600 dark:text-emerald-400">
+              {{ formatMoney(currentFreeCashUah, 'UAH', { decimals: 0 }) }}
+            </div>
+          </div>
+          <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 shrink-0">
+            На руках сьогодні
+          </span>
+        </div>
+
+        <div class="text-[11px] text-slate-500 dark:text-zinc-400">
+          <template v-if="nextGuaranteedIncome">
+            Після резерву на життя і термінові справи до «{{ nextGuaranteedIncome.title }}» ({{ formatDateUk(nextGuaranteedIncome.expected_date) }})
+          </template>
+          <template v-else>
+            Власні кошти після бази на життя, боргів і 🔴🟠🟡 плану до кінця місяця
+          </template>
+        </div>
+      </div>
+
+      <div class="card-surface p-4 flex flex-col justify-between gap-2">
+        <div class="flex items-start justify-between gap-2">
+          <div>
+            <div class="text-xs font-medium text-slate-500 dark:text-zinc-400 flex items-center gap-1.5">
+              <TrendingUp class="w-3.5 h-3.5 text-indigo-500" />
+              <span>Прогноз на кінець місяця</span>
+            </div>
+            <div class="text-2xl font-bold mt-1 tabular-nums text-indigo-600 dark:text-indigo-400">
+              {{ formatMoney(projectedFreeCashUah, 'UAH', { decimals: 0 }) }}
+            </div>
+          </div>
+          <span
+            v-if="unreceivedExpectedUah > 0"
+            class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-sky-500/15 text-sky-700 dark:text-sky-300 shrink-0 tabular-nums"
+          >
+            +{{ formatMoney(unreceivedExpectedUah, 'UAH', { decimals: 0 }) }} бонус?
+          </span>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-zinc-400">
+          <span>
+            З урахуванням {{ formatMoney(unreceivedGuaranteedUah, 'UAH', { decimals: 0 }) }} гарантованих доходів і 🔴🟠🟡 ({{ formatMoney(unpaidRequiredUah, 'UAH', { decimals: 0 }) }})
+          </span>
+          <button
+            type="button"
+            class="inline-flex items-center gap-1 font-semibold text-emerald-600 dark:text-emerald-400 hover:underline shrink-0"
+            @click="askFromAnywhere('Склади спокійний план по датах на цей місяць з урахуванням очікуваних доходів: коли і на що краще витратити залишок (борги, необовʼязкові плани, хотілки)?')"
+          >
+            <MessageCircle class="w-3.5 h-3.5" />
+            <span>План від ШІ →</span>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Expected Incomes Block -->
+    <div class="card-surface overflow-hidden">
+      <div
+        role="button"
+        tabindex="0"
+        class="px-4 py-3 flex items-center justify-between gap-2 cursor-pointer hover:bg-slate-50/70 dark:hover:bg-zinc-800/30 transition"
+        @click="incomesCollapsed = !incomesCollapsed"
+      >
+        <div class="flex items-center gap-2 min-w-0">
+          <CalendarCheck2 class="w-4 h-4 text-emerald-500 shrink-0" />
+          <span class="font-semibold text-sm truncate">Очікувані надходження</span>
+          <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 shrink-0">
+            {{ monthIncomes.length }}
+          </span>
+        </div>
+
+        <div class="flex items-center gap-2 shrink-0">
+          <span class="text-xs sm:text-sm font-bold tabular-nums text-emerald-600 dark:text-emerald-400">
+            +{{ formatMoney(unreceivedGuaranteedUah, 'UAH', { decimals: 0 }) }}
+          </span>
+          <span
+            v-if="unreceivedExpectedUah > 0"
+            class="hidden sm:inline text-[11px] font-medium text-sky-600 dark:text-sky-400 tabular-nums"
+          >
+            (+{{ formatMoney(unreceivedExpectedUah, 'UAH', { decimals: 0 }) }} очік.)
+          </span>
+          <button
+            type="button"
+            class="p-1 rounded-lg text-slate-400 hover:text-emerald-600 hover:bg-slate-100 dark:hover:bg-zinc-800"
+            title="Додати очікуваний дохід"
+            @click.stop="openAddIncome"
+          >
+            <Plus class="w-4 h-4" />
+          </button>
+          <ChevronDown v-if="incomesCollapsed" class="w-4 h-4 text-slate-400" />
+          <ChevronUp v-else class="w-4 h-4 text-slate-400" />
+        </div>
+      </div>
+
+      <div v-if="!incomesCollapsed" class="border-t border-slate-100 dark:border-zinc-800">
+        <div v-if="monthIncomes.length === 0" class="px-4 py-3.5 text-xs text-slate-400 flex items-center justify-between gap-2">
+          <span>Додай аванс, зарплату або фріланс — щоб ШІ вмів планувати покупки та погашення по датах</span>
+          <button type="button" class="text-emerald-600 dark:text-emerald-400 font-medium shrink-0" @click="openAddIncome">
+            + Додати дохід
+          </button>
+        </div>
+
+        <ul v-else class="divide-y divide-slate-100 dark:divide-zinc-800">
+          <li
+            v-for="inc in monthIncomes"
+            :key="inc.id"
+            class="px-4 py-3 flex items-center justify-between gap-2.5"
+            :class="inc.is_received ? 'opacity-55' : ''"
+          >
+            <label class="flex items-center gap-2.5 min-w-0 flex-1 cursor-pointer">
+              <input
+                type="checkbox"
+                :checked="inc.is_received"
+                class="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 shrink-0"
+                @change="store.togglePlannedIncomeReceived(inc)"
+              >
+              <div class="min-w-0">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="text-sm font-medium truncate" :class="inc.is_received ? 'line-through text-slate-400' : ''">
+                    {{ inc.title }}
+                  </span>
+                  <span
+                    class="px-1.5 py-0.5 rounded-md text-[10px] font-semibold shrink-0"
+                    :class="
+                      inc.certainty === 'guaranteed'
+                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                        : 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                    "
+                  >
+                    {{ inc.certainty === 'guaranteed' ? 'Гарантований' : 'Очікуваний' }}
+                  </span>
+                </div>
+                <div class="text-[11px] text-slate-400 mt-0.5">
+                  <span v-if="inc.is_received" class="text-emerald-600 dark:text-emerald-400">
+                    Отримано (не дублюється у прогнозі) ·
+                  </span>
+                  {{ formatDateUk(inc.expected_date) }}
+                </div>
+              </div>
+            </label>
+
+            <div class="flex items-center gap-1.5 shrink-0">
+              <span
+                class="font-semibold text-sm tabular-nums mr-1"
+                :class="inc.certainty === 'guaranteed' ? 'text-emerald-600 dark:text-emerald-400' : 'text-sky-600 dark:text-sky-400'"
+              >
+                +{{ formatMoney(inc.amount, inc.currency, { decimals: 0 }) }}
+              </span>
+              <button type="button" class="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-zinc-800" @click="openEditIncome(inc)">
+                <Pencil class="w-3.5 h-3.5" />
+              </button>
+              <button type="button" class="p-1.5 rounded-lg text-slate-400 hover:text-rose-500" @click="store.deletePlannedIncome(inc.id)">
+                <Trash2 class="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </li>
+        </ul>
+      </div>
+    </div>
+
+    <!-- Compact Wish/Optional Queue Hint -->
+    <div v-if="unpaidOptionalUah + unpaidWantUah > 0" class="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-2xl bg-purple-50/70 dark:bg-purple-950/20 border border-purple-200/60 dark:border-purple-900/40 text-xs">
+      <span class="text-slate-600 dark:text-zinc-300">
+        Черга із вільного залишку:
+        <strong>⚪ {{ formatMoney(unpaidOptionalUah, 'UAH', { decimals: 0 }) }}</strong>
+        →
+        <strong class="text-purple-700 dark:text-purple-300">💜 {{ formatMoney(unpaidWantUah, 'UAH', { decimals: 0 }) }}</strong>
+      </span>
+      <span class="text-[11px] text-slate-500 dark:text-zinc-400">
+        Покриваються з прогнозу {{ formatMoney(projectedFreeCashUah, 'UAH', { decimals: 0 }) }}
+      </span>
+    </div>
+
+    <!-- 5 Collapsible Priority Groups -->
+    <div class="space-y-3">
+      <div
+        v-for="group in grouped"
+        :key="group.meta.key"
+        class="card-surface overflow-hidden"
+      >
+        <div
+          role="button"
+          tabindex="0"
+          class="px-4 py-3 flex items-center justify-between gap-2 cursor-pointer hover:bg-slate-50/70 dark:hover:bg-zinc-800/30 transition"
+          @click="collapsed[group.meta.key] = !collapsed[group.meta.key]"
+        >
+          <div class="flex items-center gap-2 min-w-0">
+            <span class="text-sm shrink-0">{{ group.meta.emoji }}</span>
+            <span class="font-semibold text-sm truncate">{{ group.meta.label }}</span>
+            <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold shrink-0" :class="group.meta.badgeClass">
+              {{ group.items.length }}
+            </span>
+          </div>
+
+          <div class="flex items-center gap-2 shrink-0">
+            <span class="text-xs sm:text-sm font-bold tabular-nums">
+              {{ formatMoney(group.unpaidUah, 'UAH', { decimals: 0 }) }}
+            </span>
+            <button
+              type="button"
+              class="p-1 rounded-lg text-slate-400 hover:text-emerald-600 hover:bg-slate-100 dark:hover:bg-zinc-800"
+              title="Додати в цю групу"
+              @click.stop="openAddExpense(group.meta.key)"
+            >
+              <Plus class="w-4 h-4" />
+            </button>
+            <ChevronDown v-if="collapsed[group.meta.key]" class="w-4 h-4 text-slate-400" />
+            <ChevronUp v-else class="w-4 h-4 text-slate-400" />
+          </div>
+        </div>
+
+        <div v-if="!collapsed[group.meta.key]" class="border-t border-slate-100 dark:border-zinc-800">
+          <div v-if="group.items.length === 0" class="px-4 py-3 text-xs text-slate-400 flex items-center justify-between">
+            <span>{{ group.meta.shortDesc }}</span>
+            <button type="button" class="text-emerald-600 dark:text-emerald-400 font-medium" @click="openAddExpense(group.meta.key)">
+              + Додати
+            </button>
+          </div>
+
+          <ul v-else class="divide-y divide-slate-100 dark:divide-zinc-800">
+            <li
+              v-for="item in group.items"
+              :key="item.id"
+              class="px-4 py-3 flex items-center justify-between gap-2.5"
+              :class="item.is_paid ? 'opacity-55' : ''"
+            >
+              <label class="flex items-center gap-2.5 min-w-0 flex-1 cursor-pointer">
+                <input
+                  type="checkbox"
+                  :checked="item.is_paid"
+                  class="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 shrink-0"
+                  @change="store.togglePlannedPaid(item)"
+                >
+                <div class="min-w-0">
+                  <div class="text-sm font-medium truncate" :class="item.is_paid ? 'line-through text-slate-400' : ''">
+                    {{ item.title }}
+                  </div>
+                  <div v-if="item.is_paid" class="text-[10px] text-emerald-600 dark:text-emerald-400">
+                    Оплачено (не враховується в залишку)
+                  </div>
+                </div>
+              </label>
+
+              <div class="flex items-center gap-1.5 shrink-0">
+                <span class="font-semibold text-sm tabular-nums mr-1">
+                  {{ formatMoney(item.amount, item.currency, { decimals: 0 }) }}
+                </span>
+                <button type="button" class="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-zinc-800" @click="openEditExpense(item)">
+                  <Pencil class="w-3.5 h-3.5" />
+                </button>
+                <button type="button" class="p-1.5 rounded-lg text-slate-400 hover:text-rose-500" @click="store.deletePlannedExpense(item.id)">
+                  <Trash2 class="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </li>
+          </ul>
+        </div>
+      </div>
+    </div>
+
+    <PlanPlannedExpenseModal
+      :open="expenseModalOpen"
+      :month="selectedMonth"
+      :item="editingExpense"
+      :default-priority="defaultPriority"
+      @close="expenseModalOpen = false"
+    />
+
+    <PlanPlannedIncomeModal
+      :open="incomeModalOpen"
+      :month="selectedMonth"
+      :item="editingIncome"
+      @close="incomeModalOpen = false"
+    />
+  </div>
+</template>
