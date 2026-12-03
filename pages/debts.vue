@@ -588,8 +588,13 @@ async function generateAiDebtPlan() {
             </div>
           </label>
 
-          <div class="font-bold text-sm tabular-nums shrink-0">
-            {{ formatMoney(item.amount, item.currency, { decimals: 0 }) }}
+          <div class="text-right shrink-0">
+            <div class="font-bold text-sm tabular-nums">
+              {{ formatMoney(item.amount, item.currency, { decimals: item.currency === 'UAH' ? 0 : 2 }) }}
+            </div>
+            <div v-if="item.currency !== 'UAH'" class="text-[10px] text-slate-400 tabular-nums">
+              ≈ {{ formatMoney(item.amountUah, 'UAH', { decimals: 0 }) }}
+            </div>
           </div>
         </li>
       </ul>
@@ -653,7 +658,12 @@ async function generateAiDebtPlan() {
           </div>
 
           <div class="flex items-center justify-between sm:justify-end gap-2 shrink-0">
-            <span class="font-bold text-sm tabular-nums mr-1">{{ formatMoney(inst.monthly_payment, inst.currency, { decimals: 0 }) }}/міс</span>
+            <div class="text-right mr-1">
+              <div class="font-bold text-sm tabular-nums">{{ formatMoney(inst.monthly_payment, inst.currency, { decimals: inst.currency === 'UAH' ? 0 : 2 }) }}/міс</div>
+              <div v-if="inst.currency !== 'UAH'" class="text-[10px] text-slate-400 tabular-nums">
+                ≈ {{ formatMoney(toUah(inst.monthly_payment, inst.currency), 'UAH', { decimals: 0 }) }}/міс
+              </div>
+            </div>
             <button
               type="button"
               class="px-2.5 py-1 rounded-lg text-[11px] font-medium bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-700 dark:text-emerald-300 transition"
@@ -693,7 +703,12 @@ async function generateAiDebtPlan() {
           </div>
 
           <div class="flex items-center gap-2 shrink-0">
-            <span class="font-bold text-sm tabular-nums">{{ formatMoney(bill.amount, bill.currency, { decimals: 0 }) }}</span>
+            <div class="text-right">
+              <div class="font-bold text-sm tabular-nums">{{ formatMoney(bill.amount, bill.currency, { decimals: bill.currency === 'UAH' ? 0 : 2 }) }}</div>
+              <div v-if="bill.currency !== 'UAH'" class="text-[10px] text-slate-400 tabular-nums">
+                ≈ {{ formatMoney(toUah(bill.amount, bill.currency), 'UAH', { decimals: 0 }) }}
+              </div>
+            </div>
             <button type="button" class="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-zinc-800" @click="openEditBill(bill)">
               <Pencil class="w-3.5 h-3.5" />
             </button>

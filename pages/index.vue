@@ -16,7 +16,7 @@ import type { Account } from '~/types/finance'
 import { formatDateUk, formatMoney, getMonthRange, getWeekRange } from '~/utils/format'
 
 const store = useFinanceStore()
-const { rates, toUah, fromUah } = useRates()
+const { rates, toUah, txToUah, fromUah } = useRates()
 const { seeding, lastBanner, seedThreeWeeksDemo, clearDemoData } = useDemoData()
 const { openQuickCash } = useQuickModal()
 const { openCreateAccount, openEditAccount } = useAccountModal()
@@ -214,21 +214,21 @@ const weekExpensesUah = computed(() => {
       const ms = new Date(t.occurred_at).getTime()
       return ms >= startMs && ms <= endMs
     })
-    .reduce((sum, t) => sum + t.amount_uah, 0)
+    .reduce((sum, t) => sum + txToUah(t), 0)
 })
 
 const monthExpensesUah = computed(() => {
   const startMs = new Date(`${monthRange.value.start}T00:00:00`).getTime()
   return scopedTransactions.value
     .filter(t => t.type === 'expense' && new Date(t.occurred_at).getTime() >= startMs)
-    .reduce((sum, t) => sum + t.amount_uah, 0)
+    .reduce((sum, t) => sum + txToUah(t), 0)
 })
 
 const monthIncomeUah = computed(() => {
   const startMs = new Date(`${monthRange.value.start}T00:00:00`).getTime()
   return scopedTransactions.value
     .filter(t => t.type === 'income' && new Date(t.occurred_at).getTime() >= startMs)
-    .reduce((sum, t) => sum + t.amount_uah, 0)
+    .reduce((sum, t) => sum + txToUah(t), 0)
 })
 
 const categorySlices = computed(() => {
@@ -245,7 +245,7 @@ const categorySlices = computed(() => {
       color: cat?.color || '#64748b',
       amount: 0,
     }
-    entry.amount += tx.amount_uah
+    entry.amount += txToUah(tx)
     map.set(key, entry)
   }
 
@@ -402,6 +402,9 @@ async function onSeedDemo() {
               <div v-if="getAccountDebtNative(acc) > 0" class="text-[10px] text-amber-300 tabular-nums truncate">
                 Борг: -{{ formatMoney(getAccountDebtNative(acc), acc.currency, { decimals: 0 }) }}
               </div>
+              <div v-else-if="acc.currency !== 'UAH' && acc.balance > 0" class="text-[10px] text-zinc-400 tabular-nums truncate">
+                ≈ {{ formatMoney(toUah(acc.balance, acc.currency), 'UAH', { decimals: 0 }) }}
+              </div>
             </div>
             <button
               type="button"
@@ -556,17 +559,22 @@ async function onSeedDemo() {
               </div>
             </div>
 
-            <div
-              class="text-sm font-semibold tabular-nums shrink-0"
-              :class="
-                tx.type === 'income'
-                  ? 'text-emerald-600 dark:text-emerald-400'
-                  : tx.type === 'transfer'
-                    ? 'text-indigo-500'
-                    : ''
-              "
-            >
-              {{ tx.type === 'income' ? '+' : tx.type === 'expense' ? '−' : '' }}{{ formatMoney(tx.amount, tx.currency, { decimals: 0 }) }}
+            <div class="text-right shrink-0">
+              <div
+                class="text-sm font-semibold tabular-nums"
+                :class="
+                  tx.type === 'income'
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : tx.type === 'transfer'
+                      ? 'text-indigo-500'
+                      : ''
+                "
+              >
+                {{ tx.type === 'income' ? '+' : tx.type === 'expense' ? '−' : '' }}{{ formatMoney(tx.amount, tx.currency, { decimals: tx.currency === 'UAH' ? 0 : 2 }) }}
+              </div>
+              <div v-if="tx.currency !== 'UAH'" class="text-[10px] text-slate-400 dark:text-zinc-500 tabular-nums">
+                ≈ {{ formatMoney(txToUah(tx), 'UAH', { decimals: 0 }) }}
+              </div>
             </div>
           </li>
         </ul>

@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { Banknote, FileUp, Plus, X } from 'lucide-vue-next'
 import type { CurrencyCode } from '~/types/finance'
+import { formatMoney } from '~/utils/format'
 
 const { isCashModalOpen, closeQuickCash } = useQuickModal()
 const { openCreateCategory } = useCategoryModal()
+const { toUah, convert, getRateToUah } = useRates()
 const store = useFinanceStore()
 
 const amount = ref<string>('')
@@ -11,6 +13,7 @@ const description = ref<string>('')
 const selectedCategoryId = ref<string | null>(null)
 const selectedAccountId = ref<string | null>(null)
 const currency = ref<CurrencyCode>('UAH')
+const currencyTouched = ref(false)
 const saving = ref(false)
 const formError = ref<string | null>(null)
 
@@ -18,11 +21,32 @@ const expenseCategories = computed(() =>
   store.categories.value.filter(c => c.type === 'expense'),
 )
 
+const selectedAccount = computed(() =>
+  store.accounts.value.find(a => a.id === selectedAccountId.value) || null,
+)
+
+const numericAmount = computed(() => Number(String(amount.value).replace(',', '.')) || 0)
+
+const conversionPreview = computed<string | null>(() => {
+  if (numericAmount.value <= 0) return null
+  const acc = selectedAccount.value
+  const uahVal = toUah(numericAmount.value, currency.value)
+  if (acc && acc.currency !== currency.value) {
+    const deducted = convert(numericAmount.value, currency.value, acc.currency)
+    return `З «${acc.name}» спишеться ≈ ${formatMoney(deducted, acc.currency, { decimals: 0 })} (курс ${getRateToUah(currency.value)} ₴)`
+  }
+  if (currency.value !== 'UAH') {
+    return `У статистиці та аналітиці: ≈ ${formatMoney(uahVal, 'UAH', { decimals: 0 })}`
+  }
+  return null
+})
+
 watch(isCashModalOpen, (open) => {
   if (!open) return
   formError.value = null
   amount.value = ''
   description.value = ''
+  currencyTouched.value = false
 
   // Default to Cash account for 1-click cash expense
   const cashAcc = store.accounts.value.find(a => a.type === 'cash') || store.accounts.value[0]
@@ -35,14 +59,22 @@ watch(isCashModalOpen, (open) => {
 })
 
 watch(selectedAccountId, (id) => {
+  // Only auto-match account currency if the user has NOT manually picked a currency
+  if (currencyTouched.value) return
   const acc = store.accounts.value.find(a => a.id === id)
   if (acc) currency.value = acc.currency
 })
 
-const quickAmounts = [50, 100, 200, 500]
+const quickAmounts = computed(() =>
+  currency.value === 'UAH' ? [50, 100, 200, 500] : [5, 10, 20, 50],
+)
+
+const currencySymbol = computed(() =>
+  currency.value === 'USD' ? '$' : currency.value === 'EUR' ? '€' : '₴',
+)
 
 async function handleSubmit() {
-  const num = Number(String(amount.value).replace(',', '.'))
+  const num = numericAmount.value
   if (!num || num <= 0) {
     formError.value = 'Введіть коректну суму витрати'
     return
@@ -51,7 +83,7 @@ async function handleSubmit() {
   saving.value = true
   formError.value = null
   try {
-    const catName = store.getCategoryById(selectedCategoryId.value)?.name || 'Готівкова витрата'
+    const catName = store.getCategoryById(selectedCategoryId.value)?.name || 'Витрата'
     await store.addTransaction({
       account_id: selectedAccountId.value,
       category_id: selectedCategoryId.value,
@@ -59,7 +91,7 @@ async function handleSubmit() {
       amount: num,
       currency: currency.value,
       merchant: description.value.trim() || catName,
-      description: description.value.trim() || `${catName} (готівка)`,
+      description: description.value.trim() || catName,
       occurred_at: new Date().toISOString(),
       source: 'manual',
     })
@@ -102,7 +134,7 @@ async function goToPdfImport() {
               </div>
               <div>
                 <h2 class="font-bold text-base">Швидка витрата</h2>
-                <p class="text-xs text-slate-500 dark:text-zinc-400">Запис готівки або картки в один клік</p>
+                <p class="text-xs text-slate-500 dark:text-zinc-400">Запис готівки або картки у UAH / USD / EUR</p>
               </div>
             </div>
             <button
@@ -128,9 +160,23 @@ async function goToPdfImport() {
           </button>
 
           <form class="space-y-4" @submit.prevent="handleSubmit">
-            <!-- Amount -->
+            <!-- Amount + Currency Picker -->
             <div>
-              <label class="block text-xs font-medium text-slate-500 dark:text-zinc-400 mb-1.5">Сума ({{ currency }})</label>
+              <div class="flex items-center justify-between mb-1.5">
+                <label class="block text-xs font-medium text-slate-500 dark:text-zinc-400">Сума ({{ currency }})</label>
+                <div class="inline-flex p-0.5 rounded-lg bg-slate-100 dark:bg-zinc-800 text-[11px] font-semibold">
+                  <button
+                    v-for="ccy in (['UAH', 'USD', 'EUR'] as const)"
+                    :key="ccy"
+                    type="button"
+                    class="px-2 py-0.5 rounded-md transition"
+                    :class="currency === ccy ? 'bg-white dark:bg-zinc-900 shadow-sm text-emerald-600 dark:text-emerald-400' : 'text-slate-500'"
+                    @click="currency = ccy; currencyTouched = true"
+                  >
+                    {{ ccy }}
+                  </button>
+                </div>
+              </div>
               <input
                 v-model="amount"
                 type="number"
@@ -141,6 +187,9 @@ async function goToPdfImport() {
                 autofocus
                 class="w-full rounded-2xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 px-4 py-3 text-2xl font-bold text-center tracking-tight focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
               >
+              <p v-if="conversionPreview" class="text-[11px] text-center text-emerald-600 dark:text-emerald-400 mt-1.5 font-medium tabular-nums">
+                {{ conversionPreview }}
+              </p>
               <div class="flex gap-2 mt-2">
                 <button
                   v-for="preset in quickAmounts"
@@ -149,7 +198,7 @@ async function goToPdfImport() {
                   class="flex-1 py-1.5 rounded-lg text-xs font-medium bg-slate-100 dark:bg-zinc-800 hover:bg-emerald-100 dark:hover:bg-emerald-900/40 transition"
                   @click="amount = String((Number(amount) || 0) + preset)"
                 >
-                  +{{ preset }} ₴
+                  +{{ preset }} {{ currencySymbol }}
                 </button>
               </div>
             </div>
@@ -202,7 +251,7 @@ async function goToPdfImport() {
                 <input
                   v-model="description"
                   type="text"
-                  placeholder="Напр. Кава, ринок..."
+                  placeholder="Напр. Кава, підписка..."
                   class="input-base"
                 >
               </div>

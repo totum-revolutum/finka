@@ -396,12 +396,17 @@ function openEditIncome(inc: PlannedIncome) {
             </label>
 
             <div class="flex items-center gap-1.5 shrink-0">
-              <span
-                class="font-semibold text-sm tabular-nums mr-1"
-                :class="inc.certainty === 'guaranteed' ? 'text-emerald-600 dark:text-emerald-400' : 'text-sky-600 dark:text-sky-400'"
-              >
-                +{{ formatMoney(inc.amount, inc.currency, { decimals: 0 }) }}
-              </span>
+              <div class="text-right mr-1">
+                <div
+                  class="font-semibold text-sm tabular-nums"
+                  :class="inc.certainty === 'guaranteed' ? 'text-emerald-600 dark:text-emerald-400' : 'text-sky-600 dark:text-sky-400'"
+                >
+                  +{{ formatMoney(inc.amount, inc.currency, { decimals: inc.currency === 'UAH' ? 0 : 2 }) }}
+                </div>
+                <div v-if="inc.currency !== 'UAH'" class="text-[10px] text-slate-400 tabular-nums">
+                  ≈ {{ formatMoney(toUah(inc.amount, inc.currency), 'UAH', { decimals: 0 }) }}
+                </div>
+              </div>
               <button type="button" class="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-zinc-800" @click="openEditIncome(inc)">
                 <Pencil class="w-3.5 h-3.5" />
               </button>
@@ -498,9 +503,14 @@ function openEditIncome(inc: PlannedIncome) {
               </label>
 
               <div class="flex items-center gap-1.5 shrink-0">
-                <span class="font-semibold text-sm tabular-nums mr-1">
-                  {{ formatMoney(item.amount, item.currency, { decimals: 0 }) }}
-                </span>
+                <div class="text-right mr-1">
+                  <div class="font-semibold text-sm tabular-nums">
+                    {{ formatMoney(item.amount, item.currency, { decimals: item.currency === 'UAH' ? 0 : 2 }) }}
+                  </div>
+                  <div v-if="item.currency !== 'UAH'" class="text-[10px] text-slate-400 tabular-nums">
+                    ≈ {{ formatMoney(toUah(item.amount, item.currency), 'UAH', { decimals: 0 }) }}
+                  </div>
+                </div>
                 <button type="button" class="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-zinc-800" @click="openEditExpense(item)">
                   <Pencil class="w-3.5 h-3.5" />
                 </button>

@@ -401,7 +401,7 @@ async function handleArchive() {
                   <div>
                     <div class="text-slate-400">Борг по ліміту</div>
                     <div class="font-bold mt-0.5" :class="form.credit_used > 0 ? 'text-rose-500' : 'text-emerald-600 dark:text-emerald-400'">
-                      {{ form.credit_used > 0 ? `−${formatMoney(form.credit_used, form.currency, { decimals: 0 })}` : '0 ₴' }}
+                      {{ form.credit_used > 0 ? `−${formatMoney(form.credit_used, form.currency, { decimals: 0 })}` : formatMoney(0, form.currency, { decimals: 0 }) }}
                     </div>
                   </div>
                 </div>

@@ -1,5 +1,6 @@
 import type { Account, Installment, PlannedExpense, PlannedIncome, PlannedPriority, RecurringBill, WishlistItem } from '~/types/finance'
 import { getLiveExchangeRates } from '~/server/utils/rates'
+import { getTxAmountUah, toUAH } from '~/utils/currency'
 import { computeDebtObligations, type MonthlyDebtDeadline } from '~/utils/debtObligations'
 import { buildDebtItems, compareDebtStrategies } from '~/utils/debtSimulator'
 import { computeIncomeWindowMath, type WindowObligationItem } from '~/utils/financeWindow'
@@ -141,7 +142,7 @@ export async function calculateFinanceSnapshot(
     client.from('accounts').select('*').eq('user_id', userId).eq('is_archived', false),
     client.from('installments').select('*').eq('user_id', userId).eq('is_active', true),
     client.from('recurring_bills').select('*').eq('user_id', userId).eq('is_active', true),
-    client.from('transactions').select('type, amount_uah, category_id, occurred_at').eq('user_id', userId).gte('occurred_at', cutoff60),
+    client.from('transactions').select('type, amount, currency, exchange_rate, amount_uah, category_id, occurred_at').eq('user_id', userId).gte('occurred_at', cutoff60),
     client.from('categories').select('id, name').eq('user_id', userId),
     client.from('user_settings').select('*').eq('user_id', userId).maybeSingle(),
     client.from('planned_expenses').select('*').eq('user_id', userId).eq('month', currentMonthKey),
@@ -150,16 +151,7 @@ export async function calculateFinanceSnapshot(
     getLiveExchangeRates(),
   ])
 
-  const rateToUah = (ccy: string) => {
-    const code = (ccy || 'UAH').toUpperCase()
-    if (code === 'UAH') return 1
-    if (code === 'USD' || code === 'USDT') return rates.USD.nbu
-    if (code === 'EUR') return rates.EUR.nbu
-    if (code === 'GBP') return rates.GBP.nbu
-    if (code === 'PLN') return rates.PLN.nbu
-    return 1
-  }
-  const toUah = (amount: number, ccy: string) => Number((amount * rateToUah(ccy)).toFixed(2))
+  const toUah = (amount: number, ccy: string) => toUAH(amount, ccy, rates)
 
   const accounts = (accRes.data || []) as Account[]
   const installments = (!instRes.error ? (instRes.data || []) : []) as Installment[]
@@ -191,7 +183,7 @@ export async function calculateFinanceSnapshot(
     if (tx.type === 'transfer') continue
     const ms = new Date(tx.occurred_at).getTime()
     if (ms < oldestTxMs) oldestTxMs = ms
-    const val = Number(tx.amount_uah || 0)
+    const val = getTxAmountUah(tx, rates)
 
     if (tx.type === 'income' && ms >= cutoff30Ms) {
       actualIncome30d += val

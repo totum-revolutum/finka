@@ -591,36 +591,92 @@ export function useFinanceStore() {
     return normOut
   }
 
-  async function updateTransaction(id: string, patch: Partial<Pick<Transaction, 'category_id' | 'type' | 'merchant' | 'description' | 'account_id'>>) {
+  async function updateTransaction(
+    id: string,
+    patch: Partial<Pick<Transaction, 'category_id' | 'type' | 'merchant' | 'description' | 'account_id' | 'amount' | 'currency' | 'occurred_at'>>,
+  ) {
     const prev = transactions.value.find(t => t.id === id)
+    if (!prev) return
+
+    const nextType = patch.type ?? prev.type
+    const nextAccountId = patch.account_id !== undefined ? patch.account_id : prev.account_id
+    const nextCurrency = (patch.currency ?? prev.currency) as CurrencyCode
+    const nextAmount = patch.amount !== undefined ? Math.abs(Number(patch.amount) || 0) : prev.amount
+    if (!Number.isFinite(nextAmount) || nextAmount <= 0) {
+      throw new Error('Сума транзакції має бути більшою за 0')
+    }
+
+    const currencyOrAmountChanged = nextCurrency !== prev.currency || nextAmount !== prev.amount
+    const nextRate = currencyOrAmountChanged ? getRateToUah(nextCurrency) : prev.exchange_rate
+    const nextAmountUah = currencyOrAmountChanged
+      ? Number((nextAmount * nextRate).toFixed(2))
+      : prev.amount_uah
+
+    const dbPatch: Record<string, any> = {
+      ...patch,
+      amount: nextAmount,
+      currency: nextCurrency,
+      exchange_rate: nextRate,
+      amount_uah: nextAmountUah,
+    }
+
+    const financialImpactChanged = (
+      nextType !== prev.type
+      || nextAccountId !== prev.account_id
+      || nextCurrency !== prev.currency
+      || nextAmount !== prev.amount
+    )
 
     if (isDemoPreview.value) {
+      if (financialImpactChanged) {
+        // 1. Reverse previous impact on previous account
+        if (prev.account_id && (prev.type === 'expense' || prev.type === 'income')) {
+          const prevAcc = accounts.value.find(a => a.id === prev.account_id)
+          if (prevAcc) {
+            const prevAmtInAcc = convertToAccountCurrency(prev.amount, prev.currency, prevAcc.currency)
+            await applyAccountMovement(prevAcc.id, prev.type === 'income' ? 'expense' : 'income', prevAmtInAcc)
+          }
+        }
+        // 2. Apply new impact on target account
+        if (nextAccountId && (nextType === 'expense' || nextType === 'income')) {
+          const nextAcc = accounts.value.find(a => a.id === nextAccountId)
+          if (nextAcc) {
+            const nextAmtInAcc = convertToAccountCurrency(nextAmount, nextCurrency, nextAcc.currency)
+            await applyAccountMovement(nextAcc.id, nextType, nextAmtInAcc)
+          }
+        }
+      }
       const idx = transactions.value.findIndex(t => t.id === id)
-      if (idx !== -1) transactions.value[idx] = { ...transactions.value[idx], ...patch }
+      if (idx !== -1) {
+        transactions.value[idx] = { ...transactions.value[idx], ...dbPatch }
+      }
       return
     }
+
     const { data, error: updErr } = await supabase
       .from('transactions')
-      .update(patch)
+      .update(dbPatch)
       .eq('id', id)
       .select('*')
       .single()
 
     if (updErr) throw updErr
 
-    // If type changed between transfer <-> expense/income, adjust account balance/credit_used
-    if (prev && patch.type && patch.type !== prev.type && prev.account_id) {
-      const acc = accounts.value.find(a => a.id === prev.account_id)
-      if (acc) {
-        const amt = convertToAccountCurrency(prev.amount, prev.currency, acc.currency)
-        if (prev.type === 'expense' && patch.type === 'transfer') {
-          await applyAccountMovement(acc.id, 'income', amt)
+    if (financialImpactChanged) {
+      // 1. Reverse previous impact on previous account
+      if (prev.account_id && (prev.type === 'expense' || prev.type === 'income')) {
+        const prevAcc = accounts.value.find(a => a.id === prev.account_id)
+        if (prevAcc) {
+          const prevAmtInAcc = convertToAccountCurrency(prev.amount, prev.currency, prevAcc.currency)
+          await applyAccountMovement(prevAcc.id, prev.type === 'income' ? 'expense' : 'income', prevAmtInAcc)
         }
-        else if (prev.type === 'income' && patch.type === 'transfer') {
-          await applyAccountMovement(acc.id, 'expense', amt)
-        }
-        else if (prev.type === 'transfer' && (patch.type === 'expense' || patch.type === 'income')) {
-          await applyAccountMovement(acc.id, patch.type, amt)
+      }
+      // 2. Apply new impact on target account
+      if (nextAccountId && (nextType === 'expense' || nextType === 'income')) {
+        const nextAcc = accounts.value.find(a => a.id === nextAccountId)
+        if (nextAcc) {
+          const nextAmtInAcc = convertToAccountCurrency(nextAmount, nextCurrency, nextAcc.currency)
+          await applyAccountMovement(nextAcc.id, nextType, nextAmtInAcc)
         }
       }
     }

@@ -216,7 +216,10 @@ const priorityLabel: Record<WishlistItem['priority'], string> = {
 
             <div class="flex items-center gap-2 flex-wrap mt-1">
               <span class="font-bold text-base tabular-nums">
-                {{ formatMoney(item.price, item.currency, { decimals: 0 }) }}
+                {{ formatMoney(item.price, item.currency, { decimals: item.currency === 'UAH' ? 0 : 2 }) }}
+              </span>
+              <span v-if="item.currency !== 'UAH'" class="text-xs text-slate-400 tabular-nums">
+                (≈ {{ formatMoney(toUah(item.price, item.currency), 'UAH', { decimals: 0 }) }})
               </span>
               <span class="text-[11px] px-2 py-0.5 rounded-full bg-slate-100 dark:bg-zinc-800 text-slate-600 dark:text-zinc-300">
                 {{ priorityLabel[item.priority] }}

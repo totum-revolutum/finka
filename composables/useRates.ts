@@ -1,16 +1,14 @@
 import type { CurrencyCode, ExchangeRates } from '~/types/finance'
-
-const FALLBACK_RATES: ExchangeRates = {
-  USD: { buy: 41.2, sell: 41.7, nbu: 41.45 },
-  EUR: { buy: 44.3, sell: 45.0, nbu: 44.65 },
-  GBP: { buy: 52.0, sell: 53.0, nbu: 52.5 },
-  PLN: { buy: 10.2, sell: 10.6, nbu: 10.4 },
-  source: 'fallback',
-  updatedAt: new Date().toISOString(),
-}
+import {
+  convertCurrency,
+  DEFAULT_EXCHANGE_RATES,
+  getRateToUahFromRates,
+  getTxAmountUah,
+  toUAH,
+} from '~/utils/currency'
 
 export function useRates() {
-  const rates = useState<ExchangeRates>('finka-exchange-rates', () => FALLBACK_RATES)
+  const rates = useState<ExchangeRates>('finka-exchange-rates', () => DEFAULT_EXCHANGE_RATES)
   const loading = useState<boolean>('finka-rates-loading', () => false)
   const loadedOnce = useState<boolean>('finka-rates-loaded', () => false)
 
@@ -34,17 +32,19 @@ export function useRates() {
   }
 
   function getRateToUah(currency: CurrencyCode | string): number {
-    const code = currency.toUpperCase()
-    if (code === 'UAH') return 1
-    if (code === 'USDT' || code === 'USD') return rates.value.USD.nbu || rates.value.USD.sell
-    if (code === 'EUR') return rates.value.EUR.nbu || rates.value.EUR.sell
-    if (code === 'GBP') return rates.value.GBP.nbu || rates.value.GBP.sell
-    if (code === 'PLN') return rates.value.PLN.nbu || rates.value.PLN.sell
-    return 1
+    return getRateToUahFromRates(currency, rates.value)
   }
 
   function toUah(amount: number, currency: CurrencyCode | string): number {
-    return Number((amount * getRateToUah(currency)).toFixed(2))
+    return toUAH(amount, currency, rates.value)
+  }
+
+  function txToUah(tx: { amount?: number; currency?: string | null; amount_uah?: number; exchange_rate?: number }): number {
+    return getTxAmountUah(tx, rates.value)
+  }
+
+  function convert(amount: number, fromCurrency: CurrencyCode | string, toCurrency: CurrencyCode | string): number {
+    return convertCurrency(amount, fromCurrency, toCurrency, rates.value)
   }
 
   function fromUah(amountUah: number, targetCurrency: 'USD' | 'EUR'): number {
@@ -59,6 +59,8 @@ export function useRates() {
     fetchRates,
     getRateToUah,
     toUah,
+    txToUah,
+    convert,
     fromUah,
   }
 }

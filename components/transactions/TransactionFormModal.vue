@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { ArrowLeftRight, X } from 'lucide-vue-next'
-import type { CurrencyCode, TransactionType } from '~/types/finance'
+import type { CurrencyCode, Transaction, TransactionType } from '~/types/finance'
 import { formatMoney, toIsoDateOnly } from '~/utils/format'
 
 const props = defineProps<{
   open: boolean
+  transaction?: Transaction | null
 }>()
 
 const emit = defineEmits<{
@@ -12,10 +13,13 @@ const emit = defineEmits<{
 }>()
 
 const store = useFinanceStore()
-const { getRateToUah } = useRates()
+const { getRateToUah, toUah, convert } = useRates()
 const { openCreateCategory } = useCategoryModal()
 const saving = ref(false)
 const err = ref<string | null>(null)
+const currencyManuallyPicked = ref(false)
+
+const isEditing = computed(() => Boolean(props.transaction))
 
 const form = reactive({
   type: 'expense' as TransactionType,
@@ -51,6 +55,23 @@ const isCrossCurrencyTransfer = computed(() =>
   && Boolean(fromAccount.value && toAccount.value && fromAccount.value.currency !== toAccount.value.currency),
 )
 
+const currencyConversionHint = computed<string | null>(() => {
+  if (form.type === 'transfer') return null
+  const num = Number(String(form.amount).replace(',', '.')) || 0
+  if (num <= 0) return null
+  const acc = fromAccount.value
+  const uahVal = toUah(num, form.currency)
+  if (acc && acc.currency !== form.currency) {
+    const inAcc = convert(num, form.currency, acc.currency)
+    const verb = form.type === 'income' ? 'зарахується на' : 'спишеться з'
+    return `≈ ${formatMoney(inAcc, acc.currency, { decimals: 0 })} ${verb} «${acc.name}» (еквівалент ≈ ${formatMoney(uahVal, 'UAH', { decimals: 0 })})`
+  }
+  if (form.currency !== 'UAH') {
+    return `Еквівалент у статистиці: ≈ ${formatMoney(uahVal, 'UAH', { decimals: 0 })} (курс ${getRateToUah(form.currency)} ₴)`
+  }
+  return null
+})
+
 const transferPreviewHint = computed<{ tone: 'emerald' | 'amber'; text: string } | null>(() => {
   if (form.type !== 'transfer' || !fromAccount.value || !toAccount.value) return null
   const num = Number(String(form.amount).replace(',', '.')) || 0
@@ -80,22 +101,39 @@ const transferPreviewHint = computed<{ tone: 'emerald' | 'amber'; text: string }
   return null
 })
 
-watch(() => props.open, (isOpen) => {
-  if (!isOpen) return
+watch(() => [props.open, props.transaction], () => {
+  if (!props.open) return
   err.value = null
-  form.amount = ''
-  form.amount_to = ''
-  form.merchant = ''
-  form.description = ''
-  form.date = toIsoDateOnly(new Date())
-  form.account_id = store.accounts.value[0]?.id || ''
-  form.to_account_id = store.accounts.value[1]?.id || ''
-  form.currency = store.accounts.value[0]?.currency || 'UAH'
-  form.category_id = filteredCategories.value[0]?.id || ''
+  if (props.transaction) {
+    currencyManuallyPicked.value = true
+    form.type = props.transaction.type
+    form.amount = String(props.transaction.amount)
+    form.amount_to = ''
+    form.currency = props.transaction.currency
+    form.account_id = props.transaction.account_id || store.accounts.value[0]?.id || ''
+    form.to_account_id = ''
+    form.category_id = props.transaction.category_id || ''
+    form.merchant = props.transaction.merchant || ''
+    form.description = props.transaction.description || ''
+    form.date = String(props.transaction.occurred_at || '').slice(0, 10) || toIsoDateOnly(new Date())
+  }
+  else {
+    currencyManuallyPicked.value = false
+    form.type = 'expense'
+    form.amount = ''
+    form.amount_to = ''
+    form.merchant = ''
+    form.description = ''
+    form.date = toIsoDateOnly(new Date())
+    form.account_id = store.accounts.value[0]?.id || ''
+    form.to_account_id = store.accounts.value[1]?.id || ''
+    form.currency = store.accounts.value[0]?.currency || 'UAH'
+    form.category_id = filteredCategories.value[0]?.id || ''
+  }
 })
 
 watch(() => form.type, () => {
-  if (form.type === 'transfer') {
+  if (form.type === 'transfer' && !isEditing.value) {
     if (!form.to_account_id || form.to_account_id === form.account_id) {
       form.to_account_id = destinationAccounts.value[0]?.id || ''
     }
@@ -110,11 +148,15 @@ watch(() => form.type, () => {
 })
 
 watch(() => form.account_id, () => {
-  if (fromAccount.value) {
-    form.currency = fromAccount.value.currency
+  // Never overwrite a currency the user explicitly chose for expense/income!
+  if (form.type === 'transfer' && !isEditing.value) {
+    if (fromAccount.value) form.currency = fromAccount.value.currency
+    if (form.to_account_id === form.account_id) {
+      form.to_account_id = destinationAccounts.value[0]?.id || ''
+    }
   }
-  if (form.type === 'transfer' && form.to_account_id === form.account_id) {
-    form.to_account_id = destinationAccounts.value[0]?.id || ''
+  else if (!currencyManuallyPicked.value && fromAccount.value) {
+    form.currency = fromAccount.value.currency
   }
 })
 
@@ -148,7 +190,19 @@ async function submit() {
   saving.value = true
   err.value = null
   try {
-    if (form.type === 'transfer') {
+    if (isEditing.value && props.transaction) {
+      await store.updateTransaction(props.transaction.id, {
+        account_id: form.account_id || null,
+        category_id: form.category_id || null,
+        type: form.type,
+        amount: num,
+        currency: form.currency,
+        merchant: form.merchant.trim() || null,
+        description: form.description.trim() || form.merchant.trim() || 'Операція',
+        occurred_at: new Date(`${form.date}T12:00:00`).toISOString(),
+      })
+    }
+    else if (form.type === 'transfer') {
       if (!form.account_id || !form.to_account_id || form.account_id === form.to_account_id) {
         err.value = 'Оберіть різні рахунки «Звідки» і «Куди»'
         saving.value = false
@@ -200,7 +254,7 @@ async function submit() {
       <div class="w-full sm:max-w-md bg-white dark:bg-zinc-900 rounded-t-3xl sm:rounded-3xl border border-slate-200 dark:border-zinc-800 p-5 pb-safe max-h-[90dvh] overflow-y-auto space-y-4">
         <div class="flex items-center justify-between">
           <h2 class="font-bold text-base">
-            {{ form.type === 'transfer' ? 'Переказ між рахунками' : 'Нова транзакція' }}
+            {{ isEditing ? 'Редагувати транзакцію' : form.type === 'transfer' ? 'Переказ між рахунками' : 'Нова транзакція' }}
           </h2>
           <button type="button" class="p-2 rounded-xl text-slate-400 hover:bg-slate-100 dark:hover:bg-zinc-800" @click="$emit('close')">
             <X class="w-5 h-5" />
@@ -225,8 +279,8 @@ async function submit() {
             </button>
           </div>
 
-          <!-- TRANSFER MODE -->
-          <template v-if="form.type === 'transfer'">
+          <!-- TRANSFER MODE (creation) -->
+          <template v-if="form.type === 'transfer' && !isEditing">
             <div class="space-y-2.5">
               <div>
                 <label class="block text-xs text-slate-500 mb-1">Звідки списати</label>
@@ -294,7 +348,7 @@ async function submit() {
             </div>
           </template>
 
-          <!-- EXPENSE / INCOME MODE -->
+          <!-- EXPENSE / INCOME / EDIT MODE -->
           <template v-else>
             <div class="grid grid-cols-3 gap-3">
               <div class="col-span-2">
@@ -303,12 +357,23 @@ async function submit() {
               </div>
               <div>
                 <label class="block text-xs text-slate-500 mb-1">Валюта</label>
-                <select v-model="form.currency" class="input-base">
-                  <option value="UAH">UAH</option>
-                  <option value="USD">USD</option>
-                  <option value="EUR">EUR</option>
+                <select
+                  v-model="form.currency"
+                  class="input-base"
+                  @change="currencyManuallyPicked = true"
+                >
+                  <option value="UAH">UAH (₴)</option>
+                  <option value="USD">USD ($)</option>
+                  <option value="EUR">EUR (€)</option>
                 </select>
               </div>
+            </div>
+
+            <div
+              v-if="currencyConversionHint"
+              class="rounded-xl px-3 py-2 text-xs bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900/50 text-emerald-800 dark:text-emerald-300 tabular-nums"
+            >
+              {{ currencyConversionHint }}
             </div>
 
             <div class="grid grid-cols-2 gap-3">
@@ -316,7 +381,7 @@ async function submit() {
                 <label class="block text-xs text-slate-500 mb-1">Рахунок</label>
                 <select v-model="form.account_id" class="input-base">
                   <option v-for="acc in store.accounts.value" :key="acc.id" :value="acc.id">
-                    {{ acc.name }}
+                    {{ acc.name }} ({{ acc.currency }})
                   </option>
                 </select>
               </div>
@@ -359,7 +424,7 @@ async function submit() {
           <p v-if="err" class="text-xs text-rose-500">{{ err }}</p>
 
           <button type="submit" class="btn-primary w-full py-2.5" :disabled="saving">
-            {{ saving ? 'Зберігаю...' : form.type === 'transfer' ? 'Виконати переказ' : 'Додати транзакцію' }}
+            {{ saving ? 'Зберігаю...' : isEditing ? 'Зберегти зміни' : form.type === 'transfer' ? 'Виконати переказ' : 'Додати транзакцію' }}
           </button>
         </form>
       </div>

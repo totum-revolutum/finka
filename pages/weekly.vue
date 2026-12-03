@@ -29,7 +29,7 @@ const BULK_PURCHASE_THRESHOLD_UAH = 3000
 const LOCAL_PAID_STORAGE_KEY = 'finka-weekly-paid-v1'
 
 const store = useFinanceStore()
-const { toUah } = useRates()
+const { toUah, txToUah } = useRates()
 const weeks = getRecentWeeks(6)
 
 const selectedWeekStart = ref<string>(weeks[0].start)
@@ -89,7 +89,7 @@ const weekSpending = computed(() => {
     if (tx.type !== 'expense') continue
     const ms = new Date(tx.occurred_at).getTime()
     if (ms < startMs || ms > endMs) continue
-    const val = Number(tx.amount_uah) || 0
+    const val = txToUah(tx)
     totalUah += val
     txCount += 1
     if (val > BULK_PURCHASE_THRESHOLD_UAH) {
@@ -426,8 +426,13 @@ async function generateDigest() {
             </div>
           </label>
 
-          <div class="font-semibold text-sm tabular-nums shrink-0">
-            {{ formatMoney(item.amount, item.currency, { decimals: 0 }) }}
+          <div class="text-right shrink-0">
+            <div class="font-semibold text-sm tabular-nums">
+              {{ formatMoney(item.amount, item.currency, { decimals: item.currency === 'UAH' ? 0 : 2 }) }}
+            </div>
+            <div v-if="item.currency !== 'UAH'" class="text-[10px] text-slate-400 tabular-nums">
+              ≈ {{ formatMoney(item.amountUah, 'UAH', { decimals: 0 }) }}
+            </div>
           </div>
         </li>
       </ul>

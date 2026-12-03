@@ -5,6 +5,7 @@ import {
   ArrowUpRight,
   CreditCard,
   FileUp,
+  Pencil,
   Plus,
   Search,
   Tag,
@@ -14,6 +15,7 @@ import type { Transaction, TransactionType } from '~/types/finance'
 import { formatDateUk, formatMoney } from '~/utils/format'
 
 const store = useFinanceStore()
+const { txToUah } = useRates()
 const { openCreateAccount } = useAccountModal()
 const { openManageCategories } = useCategoryModal()
 
@@ -22,6 +24,17 @@ const filterType = ref<'all' | TransactionType>('all')
 const filterCategory = ref<string>('all')
 const filterAccount = ref<string>('all')
 const showAddModal = ref(false)
+const editingTx = ref<Transaction | null>(null)
+
+function openCreateTx() {
+  editingTx.value = null
+  showAddModal.value = true
+}
+
+function openEditTx(tx: Transaction) {
+  editingTx.value = tx
+  showAddModal.value = true
+}
 
 const filtered = computed(() => {
   const q = search.value.trim().toLowerCase()
@@ -41,8 +54,8 @@ const totals = computed(() => {
   let expense = 0
   let income = 0
   for (const tx of filtered.value) {
-    if (tx.type === 'expense') expense += tx.amount_uah
-    if (tx.type === 'income') income += tx.amount_uah
+    if (tx.type === 'expense') expense += txToUah(tx)
+    if (tx.type === 'income') income += txToUah(tx)
   }
   return { expense, income }
 })
@@ -85,7 +98,7 @@ async function onDelete(id: string) {
           <FileUp class="w-4 h-4 text-emerald-500" />
           <span>Імпорт PDF</span>
         </NuxtLink>
-        <button type="button" class="btn-primary text-xs sm:text-sm" @click="showAddModal = true">
+        <button type="button" class="btn-primary text-xs sm:text-sm" @click="openCreateTx">
           <Plus class="w-4 h-4" />
           <span>Додати</span>
         </button>
@@ -242,18 +255,32 @@ async function onDelete(id: string) {
               <ArrowLeftRight class="w-3.5 h-3.5" />
             </button>
 
-            <div
-              class="font-bold text-sm tabular-nums min-w-[85px] text-right"
-              :class="
-                tx.type === 'income'
-                  ? 'text-emerald-600 dark:text-emerald-400'
-                  : tx.type === 'transfer'
-                    ? 'text-indigo-500'
-                    : ''
-              "
-            >
-              {{ tx.type === 'income' ? '+' : tx.type === 'expense' ? '−' : '' }}{{ formatMoney(tx.amount, tx.currency, { decimals: 0 }) }}
+            <div class="min-w-[85px] text-right">
+              <div
+                class="font-bold text-sm tabular-nums"
+                :class="
+                  tx.type === 'income'
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : tx.type === 'transfer'
+                      ? 'text-indigo-500'
+                      : ''
+                "
+              >
+                {{ tx.type === 'income' ? '+' : tx.type === 'expense' ? '−' : '' }}{{ formatMoney(tx.amount, tx.currency, { decimals: tx.currency === 'UAH' ? 0 : 2 }) }}
+              </div>
+              <div v-if="tx.currency !== 'UAH'" class="text-[10px] text-slate-400 dark:text-zinc-500 tabular-nums">
+                ≈ {{ formatMoney(txToUah(tx), 'UAH', { decimals: 0 }) }}
+              </div>
             </div>
+
+            <button
+              type="button"
+              class="p-1.5 rounded-lg text-slate-400 hover:text-emerald-600 hover:bg-slate-100 dark:hover:bg-zinc-800 transition"
+              title="Редагувати (сума, валюта, рахунок)"
+              @click="openEditTx(tx)"
+            >
+              <Pencil class="w-4 h-4" />
+            </button>
 
             <button
               type="button"
@@ -268,6 +295,10 @@ async function onDelete(id: string) {
       </ul>
     </div>
 
-    <TransactionsTransactionFormModal :open="showAddModal" @close="showAddModal = false" />
+    <TransactionsTransactionFormModal
+      :open="showAddModal"
+      :transaction="editingTx"
+      @close="showAddModal = false; editingTx = null"
+    />
   </div>
 </template>

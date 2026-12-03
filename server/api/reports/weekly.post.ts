@@ -5,6 +5,7 @@ import { buildFinancialSnapshot } from '~/server/utils/financialSnapshot'
 import { generateJsonWithFallback, getGeminiClient } from '~/server/utils/gemini'
 import { enforceRateLimit } from '~/server/utils/rateLimit'
 import { assertIsoDate, PROMPT_INJECTION_GUARD, wrapExternalData } from '~/server/utils/validation'
+import { getTxAmountUah, toUAH } from '~/utils/currency'
 import { formatNumbersInText } from '~/utils/format'
 import { sanitizeShortLabel } from '~/utils/piiMasker'
 import { buildWeekPayments, getWeekStatusInfo } from '~/utils/weeklyPayments'
@@ -29,15 +30,6 @@ const WEEKLY_DIGEST_SYSTEM_INSTRUCTION = `Ти — уважний, практи�
 5. Усі суми форматуй із пробілами (43 311 ₴, 4 800 ₴), пиши коротко і по суті, без шаблонних префіксів.
 
 ${PROMPT_INJECTION_GUARD}`
-
-const FALLBACK_RATES: Record<string, number> = {
-  UAH: 1,
-  USD: 41.5,
-  EUR: 44.5,
-  GBP: 52.0,
-  PLN: 10.3,
-  USDT: 41.5,
-}
 
 function fmtSpace(val: number): string {
   return Math.round(val).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ' ')
@@ -68,7 +60,7 @@ export default defineEventHandler(async (event) => {
   const [txRes, catRes, accRes, setRes, billsRes, instRes, planRes, snap] = await Promise.all([
     client
       .from('transactions')
-      .select('id, type, amount_uah, merchant, description, occurred_at, category_id, account_id')
+      .select('id, type, amount, currency, exchange_rate, amount_uah, merchant, description, occurred_at, category_id, account_id')
       .eq('user_id', userId)
       .gte('occurred_at', `${weekStart}T00:00:00.000Z`)
       .lte('occurred_at', `${weekEnd}T23:59:59.999Z`)
@@ -120,7 +112,7 @@ export default defineEventHandler(async (event) => {
     accMap.set(a.id, a)
   }
 
-  const toUah = (amount: number, currency: string) => (Number(amount) || 0) * (FALLBACK_RATES[currency] || 1)
+  const toUah = (amount: number, currency: string) => toUAH(amount, currency, snap.rates)
 
   // Current week expenses & income (stored in DB for backwards compatibility)
   const currentExpenses: any[] = []
@@ -129,10 +121,10 @@ export default defineEventHandler(async (event) => {
 
   for (const tx of txRes.data || []) {
     if (tx.type === 'transfer') continue
-    const amountUah = Number(tx.amount_uah) || 0
+    const amountUah = getTxAmountUah(tx, snap.rates)
     if (tx.type === 'expense') {
       totalExpense += amountUah
-      currentExpenses.push(tx)
+      currentExpenses.push({ ...tx, _resolvedAmountUah: amountUah })
     }
     else if (tx.type === 'income') {
       totalIncome += amountUah
@@ -165,7 +157,7 @@ export default defineEventHandler(async (event) => {
   }> = []
 
   for (const tx of currentExpenses) {
-    const amountUah = Math.round(Number(tx.amount_uah) || 0)
+    const amountUah = Math.round(Number(tx._resolvedAmountUah ?? getTxAmountUah(tx, snap.rates)))
     const catName = (tx.category_id && catMap.get(tx.category_id)?.name) || 'Інше'
     const merchant = sanitizeShortLabel(tx.merchant || tx.description || 'Операція')
     const date = String(tx.occurred_at).slice(0, 10)
@@ -254,7 +246,7 @@ export default defineEventHandler(async (event) => {
       amount_uah: 0,
       count: 0,
     }
-    entry.amount_uah += Number(tx.amount_uah) || 0
+    entry.amount_uah += Number(tx._resolvedAmountUah ?? getTxAmountUah(tx, snap.rates))
     entry.count += 1
     catAgg.set(key, entry)
   }
@@ -270,13 +262,13 @@ export default defineEventHandler(async (event) => {
 
   // Top 5 largest single expenses
   const largestExpenses: LargestExpenseMetric[] = [...currentExpenses]
-    .sort((a, b) => Number(b.amount_uah) - Number(a.amount_uah))
+    .sort((a, b) => Number(b._resolvedAmountUah ?? b.amount_uah) - Number(a._resolvedAmountUah ?? a.amount_uah))
     .slice(0, 5)
     .map(tx => ({
       id: tx.id,
       merchant: tx.merchant || tx.description || 'Витрата',
       description: tx.description || '',
-      amount_uah: Number(tx.amount_uah),
+      amount_uah: Number(tx._resolvedAmountUah ?? getTxAmountUah(tx, snap.rates)),
       occurred_at: tx.occurred_at,
       category_name: (tx.category_id && catMap.get(tx.category_id)?.name) || 'Без категорії',
     }))
