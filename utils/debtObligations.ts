@@ -26,7 +26,9 @@ export interface MonthlyDebtDeadline {
 export interface UnifiedDebtObligations {
   totalCreditCardDebtUah: number
   monthlyCreditInterestUah: number
+  monthlyCreditMinPaymentUah: number
   totalInstallmentsDebtUah: number
+  monthlyInstallmentsPaymentUah: number
   activeInstallmentsCount: number
   mandatoryThisMonthTotalUah: number
   mandatoryPaidThisMonthUah: number
@@ -74,6 +76,40 @@ export function getAccountCreditDebtNative(acc: Account): number {
   const used = Math.max(0, Number(acc.credit_used) || 0)
   const negBalance = Number(acc.balance) < 0 ? Math.abs(Number(acc.balance)) : 0
   return Math.max(used, negBalance)
+}
+
+/**
+ * Unified Ukrainian bank minimum monthly payment calculation for credit cards (Monobank / OTP / Privat).
+ * - Uses manual `min_payment` from bank statement if set (> 0).
+ * - Otherwise uses `graceAmountNeeded` when card is in grace period and grace amount is set.
+ * - Otherwise uses standard 4% of used credit limit (monthly interest is ALREADY included inside,
+ *   not added on top), floored at `monthlyInterest + minBuffer` and capped at `debt + monthlyInterest`.
+ */
+export function computeCreditCardMinPayment(params: {
+  debt: number
+  monthlyInterest: number
+  manualMinPayment?: number | null
+  inGracePeriod?: boolean
+  graceAmountNeeded?: number | null
+  minInterestBuffer?: number
+}): number {
+  const debt = Math.max(0, Number(params.debt) || 0)
+  if (debt <= 0) return 0
+
+  const monthlyInterest = Math.max(0, Number(params.monthlyInterest) || 0)
+  const totalPayoff = debt + monthlyInterest
+  const manual = Number(params.manualMinPayment) || 0
+  if (manual > 0) {
+    return Number(Math.min(totalPayoff, manual).toFixed(2))
+  }
+
+  if (params.inGracePeriod && Number(params.graceAmountNeeded) > 0) {
+    return Number(Math.min(totalPayoff, Number(params.graceAmountNeeded)).toFixed(2))
+  }
+
+  const buffer = params.minInterestBuffer ?? 100
+  const standardBankMin = Math.max(debt * 0.04, monthlyInterest + buffer)
+  return Number(Math.min(totalPayoff, standardBankMin).toFixed(2))
 }
 
 function buildUpcomingDueDate(dueDay: number, refDate: Date): { iso: string; label: string; daysUntil: number } {
@@ -125,7 +161,9 @@ export function computeDebtObligations(params: {
 
   let totalCreditCardDebtUah = 0
   let monthlyCreditInterestUah = 0
+  let monthlyCreditMinPaymentUah = 0
   let totalInstallmentsDebtUah = 0
+  let monthlyInstallmentsPaymentUah = 0
   let activeInstallmentsCount = 0
 
   const deadlines: MonthlyDebtDeadline[] = []
@@ -149,11 +187,17 @@ export function computeDebtObligations(params: {
       ? (Number(acc.grace_due_day) || Number(acc.interest_day) || 25)
       : (Number(acc.interest_day) || 1)
 
-    const minPaymentNative = inGrace && Number(acc.grace_amount_needed) > 0
-      ? Number(acc.grace_amount_needed)
-      : Number(Math.min(debtNative + interestNative, Math.max(interestNative + debtNative * 0.03, Math.min(debtNative, 200))).toFixed(2))
+    const minPaymentNative = computeCreditCardMinPayment({
+      debt: debtNative,
+      monthlyInterest: interestNative,
+      manualMinPayment: acc.min_payment,
+      inGracePeriod: inGrace,
+      graceAmountNeeded: acc.grace_amount_needed,
+      minInterestBuffer: acc.currency === 'UAH' ? 100 : 3,
+    })
 
     const minPaymentUah = Math.round(toUah(minPaymentNative, acc.currency))
+    monthlyCreditMinPaymentUah += minPaymentUah
     const due = buildUpcomingDueDate(dueDay, refDate)
     const key = `cc:${acc.id}`
     const isPaid = Boolean(paidKeys?.has(key))
@@ -188,6 +232,9 @@ export function computeDebtObligations(params: {
     const monthlyNative = Number(inst.monthly_payment) || 0
     if (monthlyNative <= 0) continue
 
+    const monthlyUah = Math.round(toUah(monthlyNative, inst.currency))
+    monthlyInstallmentsPaymentUah += monthlyUah
+
     const feePct = Math.max(0, Number(inst.monthly_fee_pct) || 0)
     const dueDay = Number(inst.payment_day) || 1
     const due = buildUpcomingDueDate(dueDay, refDate)
@@ -202,7 +249,7 @@ export function computeDebtObligations(params: {
       productName: inst.name,
       amount: monthlyNative,
       currency: inst.currency,
-      amountUah: Math.round(toUah(monthlyNative, inst.currency)),
+      amountUah: monthlyUah,
       dueDay,
       dueDateIso: due.iso,
       dueDateLabel: due.label,
@@ -299,7 +346,9 @@ export function computeDebtObligations(params: {
   return {
     totalCreditCardDebtUah,
     monthlyCreditInterestUah,
+    monthlyCreditMinPaymentUah,
     totalInstallmentsDebtUah,
+    monthlyInstallmentsPaymentUah,
     activeInstallmentsCount,
     mandatoryThisMonthTotalUah,
     mandatoryPaidThisMonthUah,

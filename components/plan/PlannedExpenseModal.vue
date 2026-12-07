@@ -25,6 +25,8 @@ const form = reactive({
   currency: 'UAH' as CurrencyCode,
   priority: 'important' as PlannedPriority,
   is_paid: false,
+  repeatMonthly: false,
+  dueDay: 5,
 })
 
 watch(
@@ -38,6 +40,8 @@ watch(
       form.currency = props.item.currency
       form.priority = props.item.priority
       form.is_paid = props.item.is_paid
+      form.repeatMonthly = false
+      form.dueDay = 5
     }
     else {
       form.id = undefined
@@ -46,6 +50,8 @@ watch(
       form.currency = 'UAH'
       form.priority = props.defaultPriority || 'very_important'
       form.is_paid = false
+      form.repeatMonthly = false
+      form.dueDay = 5
     }
   },
   { immediate: true },
@@ -59,16 +65,29 @@ async function handleSubmit() {
   saving.value = true
   err.value = null
   try {
-    await store.savePlannedExpense({
-      id: form.id,
-      title: form.title.trim(),
-      amount: Number(form.amount),
-      currency: form.currency,
-      month: props.month,
-      priority: form.priority,
-      is_paid: form.is_paid,
-      wishlist_item_id: props.item?.wishlist_item_id || null,
-    })
+    if (!form.id && form.priority === 'critical' && form.repeatMonthly) {
+      await store.saveRecurringBill({
+        name: form.title.trim(),
+        amount: Number(form.amount),
+        currency: form.currency,
+        due_day: Math.min(31, Math.max(1, Math.round(Number(form.dueDay) || 1))),
+        account_id: store.accounts.value[0]?.id || null,
+        category_id: null,
+        is_essential: true,
+      })
+    }
+    else {
+      await store.savePlannedExpense({
+        id: form.id,
+        title: form.title.trim(),
+        amount: Number(form.amount),
+        currency: form.currency,
+        month: props.month,
+        priority: form.priority,
+        is_paid: form.is_paid,
+        wishlist_item_id: props.item?.wishlist_item_id || null,
+      })
+    }
     emit('close')
   }
   catch (e: any) {
@@ -150,6 +169,32 @@ async function handleSubmit() {
                   {{ p.reducesFreeCash ? 'резервує' : 'із залишку' }}
                 </span>
               </button>
+            </div>
+          </div>
+
+          <div
+            v-if="!form.id && form.priority === 'critical'"
+            class="rounded-xl border border-cyan-200/80 dark:border-cyan-900/50 bg-cyan-50/60 dark:bg-cyan-950/20 p-3 space-y-2.5"
+          >
+            <label class="flex items-start gap-2.5 cursor-pointer">
+              <input
+                v-model="form.repeatMonthly"
+                type="checkbox"
+                class="mt-0.5 rounded border-slate-300 text-cyan-600 focus:ring-cyan-500 shrink-0"
+              >
+              <div class="min-w-0">
+                <div class="text-xs font-semibold text-slate-800 dark:text-zinc-100">
+                  Повторювати щомісяця автоматично
+                </div>
+                <div class="text-[11px] text-slate-500 dark:text-zinc-400">
+                  Збережеться в «Обов'язкові оплати» і переноситиметься на кожен місяць у 🔴 Критичні
+                </div>
+              </div>
+            </label>
+
+            <div v-if="form.repeatMonthly" class="flex items-center justify-between gap-3 pt-1">
+              <label class="text-xs text-slate-600 dark:text-zinc-300">День оплати щомісяця (1–31)</label>
+              <input v-model.number="form.dueDay" type="number" min="1" max="31" required class="input-base w-20 text-center py-1.5">
             </div>
           </div>
 

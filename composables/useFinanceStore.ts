@@ -115,6 +115,7 @@ export function useFinanceStore() {
       if (assetRes.error) throw assetRes.error
       if (repRes.error) throw repRes.error
 
+      const localMinPayMap = readLocalMinPayments()
       accounts.value = (accRes.data || []).map((a: any) => ({
         ...a,
         balance: Number(a.balance || 0),
@@ -126,6 +127,9 @@ export function useFinanceStore() {
         grace_amount_needed: Number(a.grace_amount_needed || 0),
         grace_due_day: a.grace_due_day != null ? Number(a.grace_due_day) : null,
         credit_transfer_fee_pct: a.credit_transfer_fee_pct != null ? Number(a.credit_transfer_fee_pct) : 4,
+        min_payment: a.min_payment != null && Number(a.min_payment) > 0
+          ? Number(a.min_payment)
+          : (localMinPayMap[a.id] ?? null),
       }))
       categories.value = (catRes.data || []).map((c: any) => ({
         ...c,
@@ -826,6 +830,38 @@ export function useFinanceStore() {
     assets.value = assets.value.filter(a => a.id !== id)
   }
 
+  const LOCAL_MIN_PAY_KEY = 'finka-account-min-payments-v1'
+
+  function readLocalMinPayments(): Record<string, number> {
+    if (!import.meta.client) return {}
+    try {
+      const raw = localStorage.getItem(LOCAL_MIN_PAY_KEY)
+      if (!raw) return {}
+      const parsed = JSON.parse(raw)
+      return parsed && typeof parsed === 'object' ? parsed : {}
+    }
+    catch {
+      return {}
+    }
+  }
+
+  function writeLocalMinPayment(accountId: string, value: number | null) {
+    if (!import.meta.client || !accountId) return
+    try {
+      const map = readLocalMinPayments()
+      if (value != null && value > 0) {
+        map[accountId] = value
+      }
+      else {
+        delete map[accountId]
+      }
+      localStorage.setItem(LOCAL_MIN_PAY_KEY, JSON.stringify(map))
+    }
+    catch {
+      // ignore storage errors
+    }
+  }
+
   async function saveAccount(payload: {
     id?: string
     name: string
@@ -841,10 +877,15 @@ export function useFinanceStore() {
     grace_amount_needed?: number
     grace_due_day?: number | null
     credit_transfer_fee_pct?: number
+    min_payment?: number | null
     color?: string
   }): Promise<Account> {
     const uid = getUserId()
     if (!uid) throw new Error('Потрібна авторизація')
+
+    const parsedMinPayment = payload.min_payment != null && Number(payload.min_payment) > 0
+      ? Number(Number(payload.min_payment).toFixed(2))
+      : null
 
     const cleanFields = {
       name: payload.name.trim(),
@@ -860,10 +901,13 @@ export function useFinanceStore() {
       grace_amount_needed: Math.max(0, Number(payload.grace_amount_needed) || 0),
       grace_due_day: payload.grace_due_day ? Math.min(31, Math.max(1, Math.round(Number(payload.grace_due_day)))) : null,
       credit_transfer_fee_pct: Math.min(100, Math.max(0, Number(payload.credit_transfer_fee_pct ?? 4))),
+      min_payment: parsedMinPayment,
       color: payload.color || '#10b981',
     }
 
-    const normalizeAccount = (data: any): Account => ({
+    const { min_payment: _omitMinPay, ...fieldsWithoutMinPayment } = cleanFields
+
+    const normalizeAccount = (data: any, fallbackMinPay?: number | null): Account => ({
       ...data,
       balance: Number(data.balance || 0),
       credit_limit: Number(data.credit_limit || 0),
@@ -874,6 +918,9 @@ export function useFinanceStore() {
       grace_amount_needed: Number(data.grace_amount_needed || 0),
       grace_due_day: data.grace_due_day != null ? Number(data.grace_due_day) : null,
       credit_transfer_fee_pct: data.credit_transfer_fee_pct != null ? Number(data.credit_transfer_fee_pct) : 4,
+      min_payment: data.min_payment != null && Number(data.min_payment) > 0
+        ? Number(data.min_payment)
+        : (fallbackMinPay ?? null),
     })
 
     if (isDemoPreview.value) {
@@ -909,17 +956,33 @@ export function useFinanceStore() {
       color: cleanFields.color,
     }
 
+    const isMinPayColumnMissing = (msg: string) =>
+      /min_payment/i.test(msg)
+
     const isGraceColumnMissing = (msg: string) =>
-      /credit_transfer_fee_pct|in_grace_period|grace_amount_needed|grace_due_day/i.test(msg)
+      /credit_transfer_fee_pct|in_grace_period|grace_amount_needed|grace_due_day|min_payment/i.test(msg)
 
     if (payload.id) {
+      let usedLocalMinPayFallback = false
       let { data, error: err } = await supabase
         .from('accounts')
         .update(cleanFields)
         .eq('id', payload.id)
         .select('*')
         .single()
+      if (err && isMinPayColumnMissing(String(err.message || ''))) {
+        usedLocalMinPayFallback = true
+        const retry = await supabase
+          .from('accounts')
+          .update(fieldsWithoutMinPayment)
+          .eq('id', payload.id)
+          .select('*')
+          .single()
+        data = retry.data
+        err = retry.error
+      }
       if (err && isGraceColumnMissing(String(err.message || ''))) {
+        usedLocalMinPayFallback = true
         const retry = await supabase
           .from('accounts')
           .update(coreFields)
@@ -935,12 +998,14 @@ export function useFinanceStore() {
         }
         throw err
       }
-      const normalized = normalizeAccount(data)
+      writeLocalMinPayment(payload.id, parsedMinPayment)
+      const normalized = normalizeAccount(data, usedLocalMinPayFallback ? parsedMinPayment : null)
       const idx = accounts.value.findIndex(a => a.id === payload.id)
       if (idx !== -1) accounts.value[idx] = normalized
       return normalized
     }
 
+    let usedLocalMinPayFallback = false
     let { data, error: err } = await supabase
       .from('accounts')
       .insert({
@@ -949,7 +1014,21 @@ export function useFinanceStore() {
       })
       .select('*')
       .single()
+    if (err && isMinPayColumnMissing(String(err.message || ''))) {
+      usedLocalMinPayFallback = true
+      const retry = await supabase
+        .from('accounts')
+        .insert({
+          user_id: uid,
+          ...fieldsWithoutMinPayment,
+        })
+        .select('*')
+        .single()
+      data = retry.data
+      err = retry.error
+    }
     if (err && isGraceColumnMissing(String(err.message || ''))) {
+      usedLocalMinPayFallback = true
       const retry = await supabase
         .from('accounts')
         .insert({
@@ -967,7 +1046,10 @@ export function useFinanceStore() {
       }
       throw err
     }
-    const normalized = normalizeAccount(data)
+    if (data?.id) {
+      writeLocalMinPayment(data.id, parsedMinPayment)
+    }
+    const normalized = normalizeAccount(data, usedLocalMinPayFallback ? parsedMinPayment : null)
     accounts.value.push(normalized)
     return normalized
   }

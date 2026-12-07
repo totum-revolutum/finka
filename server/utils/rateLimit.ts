@@ -43,7 +43,7 @@ export function enforceRateLimit(
   if (recent.length >= options.maxRequests) {
     const oldest = recent[0] || now
     const retryAfterSec = Math.max(1, Math.ceil((windowMs - (now - oldest)) / 1000))
-    setResponseHeader(event, 'Retry-After', String(retryAfterSec))
+    setResponseHeader(event, 'Retry-After', retryAfterSec)
     throw createError({
       statusCode: 429,
       statusMessage: 'Too Many Requests',

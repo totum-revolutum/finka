@@ -58,6 +58,7 @@ CREATE TABLE IF NOT EXISTS public.accounts (
   in_grace_period         BOOLEAN        NOT NULL DEFAULT FALSE,
   grace_amount_needed     NUMERIC(14, 2) NOT NULL DEFAULT 0.00 CHECK (grace_amount_needed >= 0),
   grace_due_day           INTEGER        CHECK (grace_due_day IS NULL OR (grace_due_day >= 1 AND grace_due_day <= 31)),
+  min_payment             NUMERIC(14, 2) DEFAULT NULL CHECK (min_payment IS NULL OR min_payment >= 0),
   credit_transfer_fee_pct NUMERIC(5, 2)  NOT NULL DEFAULT 4.00 CHECK (credit_transfer_fee_pct >= 0 AND credit_transfer_fee_pct <= 100),
   color                 TEXT NOT NULL DEFAULT '#10b981',
   is_default            BOOLEAN NOT NULL DEFAULT FALSE,

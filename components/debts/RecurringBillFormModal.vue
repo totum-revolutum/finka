@@ -100,7 +100,7 @@ async function handleSubmit() {
             </div>
             <div>
               <h2 class="font-bold text-base">{{ bill ? 'Редагувати оплату' : 'Обов\'язкова щомісячна оплата' }}</h2>
-              <p class="text-xs text-slate-500 dark:text-zinc-400">Автоматично віднімається у Safe-to-Spend</p>
+              <p class="text-xs text-slate-500 dark:text-zinc-400">Автоматично переноситься щомісяця в 🔴 Критичні плану</p>
             </div>
           </div>
           <button type="button" class="p-2 rounded-xl text-slate-400 hover:bg-slate-100 dark:hover:bg-zinc-800" @click="$emit('close')">

@@ -1,4 +1,5 @@
 import type { Account, Installment } from '~/types/finance'
+import { computeCreditCardMinPayment } from '~/utils/debtObligations'
 
 export interface DebtItemInput {
   id: string
@@ -112,8 +113,20 @@ export function buildDebtItems(
 
     const monthlyRate = Math.max(0, Number(acc.monthly_interest_rate || 0))
     const monthlyInterest = (usedUah * monthlyRate) / 100
-    // Typical Ukrainian credit card min payment: ~5% of debt or interest + 2% principal (min 100 UAH)
-    const minPayment = Math.min(usedUah + monthlyInterest, Math.max(monthlyInterest + usedUah * 0.03, Math.min(usedUah, 200)))
+    const manualMinUah = acc.min_payment && Number(acc.min_payment) > 0
+      ? toUah(Number(acc.min_payment), acc.currency)
+      : null
+    const graceNeededUah = acc.in_grace_period && Number(acc.grace_amount_needed) > 0
+      ? toUah(Number(acc.grace_amount_needed), acc.currency)
+      : null
+    // Standard Ukrainian bank minimum payment (4% of debt with interest included, or manual override)
+    const minPayment = computeCreditCardMinPayment({
+      debt: usedUah,
+      monthlyInterest,
+      manualMinPayment: manualMinUah,
+      inGracePeriod: Boolean(acc.in_grace_period),
+      graceAmountNeeded: graceNeededUah,
+    })
 
     items.push({
       id: `cc-${acc.id}`,
@@ -247,7 +260,10 @@ export function simulatePayoff(
 
       let minReq = d.minPaymentUah
       if (d.kind === 'credit_card') {
-        minReq = Math.max(interestNow + d.remaining * 0.03, Math.min(d.remaining + interestNow, 200))
+        minReq = computeCreditCardMinPayment({
+          debt: d.remaining,
+          monthlyInterest: interestNow,
+        })
       }
 
       const payoffNeeded = d.remaining + interestNow

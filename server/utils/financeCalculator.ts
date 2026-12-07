@@ -1,7 +1,7 @@
 import type { Account, Installment, PlannedExpense, PlannedIncome, PlannedPriority, RecurringBill, WishlistItem } from '~/types/finance'
 import { getLiveExchangeRates } from '~/server/utils/rates'
 import { getTxAmountUah, toUAH } from '~/utils/currency'
-import { computeDebtObligations, type MonthlyDebtDeadline } from '~/utils/debtObligations'
+import { computeCreditCardMinPayment, computeDebtObligations, type MonthlyDebtDeadline } from '~/utils/debtObligations'
 import { buildDebtItems, compareDebtStrategies } from '~/utils/debtSimulator'
 import { computeIncomeWindowMath, type WindowObligationItem } from '~/utils/financeWindow'
 import { sanitizeShortLabel } from '~/utils/piiMasker'
@@ -327,11 +327,22 @@ export async function calculateFinanceSnapshot(
       const limitUah = Math.round(toUah(Number(a.credit_limit || 0), a.currency))
       const monthlyRate = Math.max(0, Number(a.monthly_interest_rate || 0))
       const interestNow = Math.round((debtUah * monthlyRate) / 100)
-      const minPay = Math.round(Math.min(debtUah + interestNow, Math.max(interestNow + debtUah * 0.03, Math.min(debtUah, 200))))
       const inGrace = Boolean(a.in_grace_period)
+      const manualMinUah = a.min_payment && Number(a.min_payment) > 0
+        ? toUah(Number(a.min_payment), a.currency)
+        : null
       const graceNeeded = inGrace
         ? Math.round(toUah(Number(a.grace_amount_needed || debtNative), a.currency))
         : 0
+      const minPay = Math.round(
+        computeCreditCardMinPayment({
+          debt: debtUah,
+          monthlyInterest: interestNow,
+          manualMinPayment: manualMinUah,
+          inGracePeriod: inGrace,
+          graceAmountNeeded: inGrace && Number(a.grace_amount_needed) > 0 ? graceNeeded : null,
+        }),
+      )
       const graceDueDay = a.grace_due_day ?? a.interest_day ?? 25
       const canSaveGraceNow = inGrace && graceNeeded > 0 && graceNeeded <= (windowMath.projectedFreeCashEndOfMonth + minPay)
 

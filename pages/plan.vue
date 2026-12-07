@@ -9,11 +9,12 @@ import {
   MessageCircle,
   Pencil,
   Plus,
+  Repeat,
   Trash2,
   TrendingUp,
   Wallet,
 } from 'lucide-vue-next'
-import type { PlannedExpense, PlannedIncome, PlannedPriority } from '~/types/finance'
+import type { PlannedExpense, PlannedIncome, PlannedPriority, RecurringBill } from '~/types/finance'
 import { computeDebtObligations } from '~/utils/debtObligations'
 import { computeIncomeWindowMath } from '~/utils/financeWindow'
 import { formatDateUk, formatMoney } from '~/utils/format'
@@ -22,11 +23,15 @@ import { PLANNED_PRIORITIES } from '~/utils/priorities'
 const store = useFinanceStore()
 const { toUah } = useRates()
 const { askFromAnywhere } = useAiChat()
+const { getPaidSet, isKeyPaid, toggleKeyPaid } = useMonthlyPaidKeys()
 
 const selectedMonth = ref<string>(new Date().toISOString().slice(0, 7))
 const expenseModalOpen = ref(false)
 const editingExpense = ref<PlannedExpense | null>(null)
 const defaultPriority = ref<PlannedPriority>('very_important')
+
+const billModalOpen = ref(false)
+const editingBill = ref<RecurringBill | null>(null)
 
 const incomeModalOpen = ref(false)
 const editingIncome = ref<PlannedIncome | null>(null)
@@ -87,16 +92,34 @@ const monthItems = computed(() =>
   store.plannedExpenses.value.filter(p => p.month === selectedMonth.value),
 )
 
+// Active mandatory monthly payments from Debts -> "Обов'язкові" auto-carry over into 🔴 Критичні every month
+const activeRecurringBills = computed(() =>
+  store.recurringBills.value
+    .filter(b => b.is_active !== false && Number(b.amount) > 0)
+    .slice()
+    .sort((a, b) => (Number(a.due_day) || 1) - (Number(b.due_day) || 1)),
+)
+
 const grouped = computed(() =>
   PLANNED_PRIORITIES.map((meta) => {
     const items = monthItems.value.filter(i => i.priority === meta.key)
-    const totalUah = items.reduce((s, i) => s + toUah(i.amount, i.currency), 0)
-    const unpaidUah = items.filter(i => !i.is_paid).reduce((s, i) => s + toUah(i.amount, i.currency), 0)
+    const recurringBills = meta.key === 'critical' ? activeRecurringBills.value : []
+
+    const itemsTotalUah = items.reduce((s, i) => s + toUah(i.amount, i.currency), 0)
+    const itemsUnpaidUah = items.filter(i => !i.is_paid).reduce((s, i) => s + toUah(i.amount, i.currency), 0)
+
+    const recurringTotalUah = recurringBills.reduce((s, b) => s + toUah(b.amount, b.currency), 0)
+    const recurringUnpaidUah = recurringBills
+      .filter(b => !isKeyPaid(selectedMonth.value, `bill:${b.id}`))
+      .reduce((s, b) => s + toUah(b.amount, b.currency), 0)
+
     return {
       meta,
       items,
-      totalUah,
-      unpaidUah,
+      recurringBills,
+      count: items.length + recurringBills.length,
+      totalUah: itemsTotalUah + recurringTotalUah,
+      unpaidUah: itemsUnpaidUah + recurringUnpaidUah,
     }
   }),
 )
@@ -135,6 +158,13 @@ const holidayReserveUah = computed(() => {
   return monthNum === 12 ? Math.round(baseLivingUah.value * 0.25) : 0
 })
 
+const selectedMonthRefDate = computed(() => {
+  const now = new Date()
+  const [y, m] = selectedMonth.value.split('-').map(Number)
+  const nowMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`
+  return selectedMonth.value === nowMonth ? now : new Date(y, m - 1, 1)
+})
+
 const monthObligations = computed(() =>
   computeDebtObligations({
     accounts: store.accounts.value,
@@ -142,14 +172,13 @@ const monthObligations = computed(() =>
     recurringBills: store.recurringBills.value,
     plannedExpenses: store.plannedExpenses.value,
     toUah,
+    paidKeys: getPaidSet(selectedMonth.value),
+    refDate: selectedMonthRefDate.value,
   }),
 )
 
 const windowMath = computed(() => {
-  const now = new Date()
-  const [y, m] = selectedMonth.value.split('-').map(Number)
-  const nowMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`
-  const refDate = selectedMonth.value === nowMonth ? now : new Date(y, m - 1, 1)
+  const refDate = selectedMonthRefDate.value
 
   const nextInc = nextGuaranteedIncome.value
     ? {
@@ -204,6 +233,11 @@ function openAddIncome() {
 function openEditIncome(inc: PlannedIncome) {
   editingIncome.value = inc
   incomeModalOpen.value = true
+}
+
+function openEditBill(bill: RecurringBill) {
+  editingBill.value = bill
+  billModalOpen.value = true
 }
 </script>
 
@@ -449,7 +483,7 @@ function openEditIncome(inc: PlannedIncome) {
             <span class="text-sm shrink-0">{{ group.meta.emoji }}</span>
             <span class="font-semibold text-sm truncate">{{ group.meta.label }}</span>
             <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold shrink-0" :class="group.meta.badgeClass">
-              {{ group.items.length }}
+              {{ group.count }}
             </span>
           </div>
 
@@ -471,7 +505,7 @@ function openEditIncome(inc: PlannedIncome) {
         </div>
 
         <div v-if="!collapsed[group.meta.key]" class="border-t border-slate-100 dark:border-zinc-800">
-          <div v-if="group.items.length === 0" class="px-4 py-3 text-xs text-slate-400 flex items-center justify-between">
+          <div v-if="group.count === 0" class="px-4 py-3 text-xs text-slate-400 flex items-center justify-between">
             <span>{{ group.meta.shortDesc }}</span>
             <button type="button" class="text-emerald-600 dark:text-emerald-400 font-medium" @click="openAddExpense(group.meta.key)">
               + Додати
@@ -479,6 +513,57 @@ function openEditIncome(inc: PlannedIncome) {
           </div>
 
           <ul v-else class="divide-y divide-slate-100 dark:divide-zinc-800">
+            <!-- Auto-carried mandatory monthly bills (only inside 🔴 Критичні) -->
+            <li
+              v-for="bill in group.recurringBills"
+              :key="`bill-${bill.id}`"
+              class="px-4 py-3 flex items-center justify-between gap-2.5"
+              :class="isKeyPaid(selectedMonth, `bill:${bill.id}`) ? 'opacity-55' : ''"
+            >
+              <label class="flex items-center gap-2.5 min-w-0 flex-1 cursor-pointer">
+                <input
+                  type="checkbox"
+                  :checked="isKeyPaid(selectedMonth, `bill:${bill.id}`)"
+                  class="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 shrink-0"
+                  @change="toggleKeyPaid(selectedMonth, `bill:${bill.id}`)"
+                >
+                <div class="min-w-0">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span
+                      class="text-sm font-medium truncate"
+                      :class="isKeyPaid(selectedMonth, `bill:${bill.id}`) ? 'line-through text-slate-400' : ''"
+                    >
+                      {{ bill.name }}
+                    </span>
+                    <span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-semibold bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 shrink-0">
+                      <Repeat class="w-2.5 h-2.5" />
+                      <span>Щомісячно · до {{ bill.due_day }}-го</span>
+                    </span>
+                  </div>
+                  <div v-if="isKeyPaid(selectedMonth, `bill:${bill.id}`)" class="text-[10px] text-emerald-600 dark:text-emerald-400 mt-0.5">
+                    Оплачено в цьому місяці (синхронізовано з Боргами)
+                  </div>
+                </div>
+              </label>
+
+              <div class="flex items-center gap-1.5 shrink-0">
+                <div class="text-right mr-1">
+                  <div class="font-semibold text-sm tabular-nums">
+                    {{ formatMoney(bill.amount, bill.currency, { decimals: bill.currency === 'UAH' ? 0 : 2 }) }}
+                  </div>
+                  <div v-if="bill.currency !== 'UAH'" class="text-[10px] text-slate-400 tabular-nums">
+                    ≈ {{ formatMoney(toUah(bill.amount, bill.currency), 'UAH', { decimals: 0 }) }}
+                  </div>
+                </div>
+                <button type="button" class="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-zinc-800" @click="openEditBill(bill)">
+                  <Pencil class="w-3.5 h-3.5" />
+                </button>
+                <button type="button" class="p-1.5 rounded-lg text-slate-400 hover:text-rose-500" @click="store.deleteRecurringBill(bill.id)">
+                  <Trash2 class="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </li>
+
             <li
               v-for="item in group.items"
               :key="item.id"
@@ -537,6 +622,12 @@ function openEditIncome(inc: PlannedIncome) {
       :month="selectedMonth"
       :item="editingIncome"
       @close="incomeModalOpen = false"
+    />
+
+    <DebtsRecurringBillFormModal
+      :open="billModalOpen"
+      :bill="editingBill"
+      @close="billModalOpen = false"
     />
   </div>
 </template>

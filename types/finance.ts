@@ -118,6 +118,7 @@ export interface Account {
   grace_amount_needed: number
   grace_due_day: number | null
   credit_transfer_fee_pct: number
+  min_payment?: number | null
   color: string
   is_default: boolean
   is_archived: boolean

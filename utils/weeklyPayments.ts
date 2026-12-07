@@ -1,4 +1,5 @@
 import type { Account, Installment, PlannedExpense, RecurringBill } from '~/types/finance'
+import { computeCreditCardMinPayment } from '~/utils/debtObligations'
 
 export type WeekStatus = 'in_progress' | 'completed'
 
@@ -196,9 +197,19 @@ export function buildWeekPayments(params: {
     if (!matchDate) continue
 
     const key = `cc:${acc.id}`
-    const amount = acc.in_grace_period
-      ? (Number(acc.grace_amount_needed) > 0 ? Number(acc.grace_amount_needed) : debt)
-      : Math.round(Math.min(debt, Math.max((debt * (Number(acc.monthly_interest_rate) || 0)) / 100 + debt * 0.03, Math.min(debt, 200))))
+    const monthlyInterest = (debt * Math.max(0, Number(acc.monthly_interest_rate) || 0)) / 100
+    const amount = Math.round(
+      computeCreditCardMinPayment({
+        debt,
+        monthlyInterest,
+        manualMinPayment: acc.min_payment,
+        inGracePeriod: Boolean(acc.in_grace_period),
+        graceAmountNeeded: acc.in_grace_period
+          ? (Number(acc.grace_amount_needed) > 0 ? Number(acc.grace_amount_needed) : debt)
+          : null,
+        minInterestBuffer: (acc.currency || 'UAH') === 'UAH' ? 100 : 3,
+      }),
+    )
 
     items.push({
       key,

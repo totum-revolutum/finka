@@ -16,11 +16,10 @@ import { computeDebtObligations, getMonthLocativeUk, type MonthlyDebtDeadline } 
 import { computeIncomeWindowMath } from '~/utils/financeWindow'
 import { formatDateUk, formatMoney, formatNumbersInText } from '~/utils/format'
 
-const LOCAL_PAID_KEY = 'finka-debts-paid-v1'
-
 const store = useFinanceStore()
 const { toUah } = useRates()
 const { openCreateAccount, openEditAccount } = useAccountModal()
+const { getPaidSet, toggleKeyPaid, markKeyPaid } = useMonthlyPaidKeys()
 
 const activeTab = ref<'installments' | 'bills' | 'cards'>('installments')
 const deadlineFilter = ref<'all' | 'debts' | 'plan'>('all')
@@ -39,36 +38,7 @@ const nowDate = new Date()
 const currentMonthKey = `${nowDate.getFullYear()}-${String(nowDate.getMonth() + 1).padStart(2, '0')}`
 const currentMonthLocative = getMonthLocativeUk(nowDate)
 
-// Monthly paid checkboxes for credit cards / installments / recurring bills (persisted locally per YYYY-MM)
-const paidKeysByMonth = ref<Record<string, string[]>>({})
-
-onMounted(() => {
-  try {
-    const raw = localStorage.getItem(LOCAL_PAID_KEY)
-    if (raw) {
-      const parsed = JSON.parse(raw)
-      if (parsed && typeof parsed === 'object') {
-        paidKeysByMonth.value = parsed
-      }
-    }
-  }
-  catch {
-    // ignore storage errors
-  }
-})
-
-function persistPaidKeys() {
-  try {
-    localStorage.setItem(LOCAL_PAID_KEY, JSON.stringify(paidKeysByMonth.value))
-  }
-  catch {
-    // ignore storage errors
-  }
-}
-
-const currentMonthPaidSet = computed(() =>
-  new Set<string>(paidKeysByMonth.value[currentMonthKey] || []),
-)
+const currentMonthPaidSet = computed(() => getPaidSet(currentMonthKey))
 
 const creditCards = computed(() =>
   store.accounts.value.filter(a => (a.credit_limit || 0) > 0 || (a.credit_used || 0) > 0 || a.balance < 0),
@@ -216,18 +186,7 @@ async function toggleDeadlinePaid(item: MonthlyDebtDeadline) {
     return
   }
 
-  const next = new Set(paidKeysByMonth.value[currentMonthKey] || [])
-  if (next.has(item.key)) {
-    next.delete(item.key)
-  }
-  else {
-    next.add(item.key)
-  }
-  paidKeysByMonth.value = {
-    ...paidKeysByMonth.value,
-    [currentMonthKey]: Array.from(next),
-  }
-  persistPaidKeys()
+  toggleKeyPaid(currentMonthKey, item.key)
 }
 
 function openCreateInst() {
@@ -255,10 +214,7 @@ async function onPayInstallmentMonth(inst: Installment) {
   try {
     await store.recordInstallmentPayment(inst, true)
     // Automatically mark this month's deadline as paid too
-    const next = new Set(paidKeysByMonth.value[currentMonthKey] || [])
-    next.add(`inst:${inst.id}`)
-    paidKeysByMonth.value = { ...paidKeysByMonth.value, [currentMonthKey]: Array.from(next) }
-    persistPaidKeys()
+    markKeyPaid(currentMonthKey, `inst:${inst.id}`)
     notice.value = `Зараховано платіж по «${inst.name}» (${formatMoney(inst.monthly_payment, inst.currency, { decimals: 0 })}).`
   }
   finally {
@@ -329,8 +285,16 @@ async function generateAiDebtPlan() {
         <div class="text-xl sm:text-2xl font-bold mt-1 text-rose-600 dark:text-rose-400 tabular-nums">
           {{ formatMoney(obligations.totalCreditCardDebtUah, 'UAH', { decimals: 0 }) }}
         </div>
-        <div class="text-[11px] text-slate-500 dark:text-zinc-400 mt-1 tabular-nums">
-          ~{{ formatMoney(obligations.monthlyCreditInterestUah, 'UAH', { decimals: 0 }) }}/міс відсотків
+        <div class="text-[11px] text-slate-500 dark:text-zinc-400 mt-1 tabular-nums leading-snug">
+          <template v-if="obligations.monthlyCreditMinPaymentUah > 0">
+            Мін. платіж: ~{{ formatMoney(obligations.monthlyCreditMinPaymentUah, 'UAH', { decimals: 0 }) }}/міс
+            <span class="opacity-85">
+              (з них ~{{ formatMoney(obligations.monthlyCreditInterestUah, 'UAH', { decimals: 0 }) }} відсотки)
+            </span>
+          </template>
+          <template v-else>
+            Боргу по кредитках немає
+          </template>
         </div>
       </div>
 
@@ -339,8 +303,11 @@ async function generateAiDebtPlan() {
         <div class="text-xl sm:text-2xl font-bold mt-1 text-amber-600 dark:text-amber-400 tabular-nums">
           {{ formatMoney(obligations.totalInstallmentsDebtUah, 'UAH', { decimals: 0 }) }}
         </div>
-        <div class="text-[11px] text-slate-500 dark:text-zinc-400 mt-1">
+        <div class="text-[11px] text-slate-500 dark:text-zinc-400 mt-1 tabular-nums">
           {{ pluralizeInstallmentsUk(obligations.activeInstallmentsCount) }}
+          <template v-if="obligations.monthlyInstallmentsPaymentUah > 0">
+            • {{ formatMoney(obligations.monthlyInstallmentsPaymentUah, 'UAH', { decimals: 0 }) }}/міс
+          </template>
         </div>
       </div>
 
@@ -685,8 +652,15 @@ async function generateAiDebtPlan() {
 
     <!-- Tab 2: Mandatory Monthly Bills -->
     <div v-else-if="activeTab === 'bills'" class="card-surface overflow-hidden">
+      <div class="px-4 py-2.5 bg-cyan-50/70 dark:bg-cyan-950/25 border-b border-cyan-200/60 dark:border-cyan-900/40 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-zinc-300">
+        <span>Регулярні щомісячні оплати (не борги) — автоматично переносяться на кожен місяць у <strong>🔴 Критичні</strong> плану.</span>
+        <NuxtLink to="/plan" class="font-semibold text-emerald-600 dark:text-emerald-400 hover:underline shrink-0">
+          Відкрити План →
+        </NuxtLink>
+      </div>
+
       <div v-if="store.recurringBills.value.length === 0" class="p-8 text-center space-y-2">
-        <p class="text-xs text-slate-500 dark:text-zinc-400">Додайте оренду, комуналку, інтернет чи зв'язок — ШІ автоматично врахує їх у Safe-to-Spend.</p>
+        <p class="text-xs text-slate-500 dark:text-zinc-400">Додайте оренду, комуналку, інтернет чи зв'язок — вони автоматично потраплятимуть щомісяця в 🔴 Критичні плану та Safe-to-Spend.</p>
         <button type="button" class="btn-secondary text-xs" @click="openCreateBill">
           <Plus class="w-3.5 h-3.5" /> Додати оплату
         </button>
@@ -746,9 +720,12 @@ async function generateAiDebtPlan() {
                   {{ acc.in_grace_period ? `Грейс 0% до ${acc.grace_due_day || 25}-го` : 'Поза грейсом (капає %)' }}
                 </span>
               </div>
-              <div class="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
+              <div class="text-xs text-slate-500 dark:text-zinc-400 mt-0.5 tabular-nums">
                 Борг {{ formatMoney(acc.credit_used, acc.currency, { decimals: 0 }) }} / ліміт {{ formatMoney(acc.credit_limit, acc.currency, { decimals: 0 }) }}
                 <span v-if="acc.monthly_interest_rate > 0"> · {{ acc.monthly_interest_rate }}%/міс</span>
+                <span v-if="acc.min_payment && acc.min_payment > 0" class="text-amber-600 dark:text-amber-400 font-medium">
+                  · мін. {{ formatMoney(acc.min_payment, acc.currency, { decimals: 0 }) }}/міс
+                </span>
               </div>
             </div>
           </div>

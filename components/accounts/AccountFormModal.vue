@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { CreditCard, Percent, Trash2, X } from 'lucide-vue-next'
 import type { AccountType, BankCode, CurrencyCode } from '~/types/finance'
+import { computeCreditCardMinPayment } from '~/utils/debtObligations'
 import { formatMoney } from '~/utils/format'
 
 const { isOpen, editingAccount, closeAccountModal, notifyCreated } = useAccountModal()
@@ -45,6 +46,7 @@ const form = reactive({
   grace_amount_needed: 0,
   grace_due_day: 25 as number | null,
   credit_transfer_fee_pct: 4,
+  min_payment: null as number | null,
   color: '#18181b',
 })
 
@@ -82,6 +84,29 @@ const estimatedMonthlyInterest = computed(() => {
   return Number(((used * rate) / 100).toFixed(2))
 })
 
+const estimatedAutoMinPayment = computed(() => {
+  if (!hasCreditLimit.value) return 0
+  return computeCreditCardMinPayment({
+    debt: Math.max(0, Number(form.credit_used) || 0),
+    monthlyInterest: estimatedMonthlyInterest.value,
+    inGracePeriod: Boolean(form.in_grace_period),
+    graceAmountNeeded: form.grace_amount_needed,
+    minInterestBuffer: form.currency === 'UAH' ? 100 : 3,
+  })
+})
+
+const estimatedEffectiveMinPayment = computed(() => {
+  if (!hasCreditLimit.value) return 0
+  return computeCreditCardMinPayment({
+    debt: Math.max(0, Number(form.credit_used) || 0),
+    monthlyInterest: estimatedMonthlyInterest.value,
+    manualMinPayment: form.min_payment,
+    inGracePeriod: Boolean(form.in_grace_period),
+    graceAmountNeeded: form.grace_amount_needed,
+    minInterestBuffer: form.currency === 'UAH' ? 100 : 3,
+  })
+})
+
 watch(hasCreditLimit, (enabled) => {
   if (enabled) {
     syncBankDisplayedFromParts()
@@ -106,6 +131,7 @@ watch(isOpen, (open) => {
     form.grace_amount_needed = acc.grace_amount_needed || 0
     form.grace_due_day = acc.grace_due_day ?? acc.interest_day ?? 25
     form.credit_transfer_fee_pct = acc.credit_transfer_fee_pct ?? 4
+    form.min_payment = acc.min_payment != null && Number(acc.min_payment) > 0 ? Number(acc.min_payment) : null
     form.color = acc.color || '#10b981'
     hasCreditLimit.value = (acc.credit_limit || 0) > 0 || (acc.credit_used || 0) > 0
     syncBankDisplayedFromParts()
@@ -125,6 +151,7 @@ watch(isOpen, (open) => {
     form.grace_amount_needed = 0
     form.grace_due_day = 25
     form.credit_transfer_fee_pct = 4
+    form.min_payment = null
     form.color = '#18181b'
     hasCreditLimit.value = false
   }
@@ -170,6 +197,9 @@ async function handleSubmit() {
       grace_amount_needed: hasCreditLimit.value && form.in_grace_period ? Math.max(0, Number(form.grace_amount_needed) || 0) : 0,
       grace_due_day: hasCreditLimit.value && form.in_grace_period ? (form.grace_due_day || 25) : null,
       credit_transfer_fee_pct: hasCreditLimit.value ? Math.max(0, Number(form.credit_transfer_fee_pct) || 0) : 0,
+      min_payment: hasCreditLimit.value && form.min_payment && Number(form.min_payment) > 0
+        ? Number(form.min_payment)
+        : null,
       color: form.color,
     })
     if (!editingAccount.value) {
@@ -421,6 +451,24 @@ async function handleArchive() {
                   </div>
                 </div>
 
+                <!-- Optional Manual Minimum Payment Override -->
+                <div>
+                  <label class="block text-[11px] text-slate-500 mb-1">
+                    Обов'язковий платіж з виписки банку ({{ form.currency === 'UAH' ? 'грн/міс' : `${form.currency}/міс` }})
+                  </label>
+                  <input
+                    v-model.number="form.min_payment"
+                    type="number"
+                    min="0"
+                    step="1"
+                    :placeholder="estimatedAutoMinPayment > 0 ? `Авто: ~${Math.round(estimatedAutoMinPayment)} (4% від боргу)` : 'Авто: 4% від боргу'"
+                    class="input-base py-2 text-xs"
+                  >
+                  <p class="text-[10px] text-slate-400 mt-1">
+                    Необов'язково: впиши точну цифру з Monobank чи ОТП або залиш порожнім для авторозрахунку (4% від боргу).
+                  </p>
+                </div>
+
                 <!-- Grace Period Toggle -->
                 <div class="rounded-xl bg-white dark:bg-zinc-900 border border-slate-200/80 dark:border-zinc-800 p-3 space-y-2.5">
                   <label class="flex items-center justify-between gap-2 cursor-pointer text-xs font-medium">
@@ -456,12 +504,19 @@ async function handleArchive() {
                 </div>
 
                 <div
-                  v-if="estimatedMonthlyInterest > 0"
-                  class="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200/70 dark:border-amber-900/50 text-xs text-amber-800 dark:text-amber-200"
+                  v-if="estimatedEffectiveMinPayment > 0 || estimatedMonthlyInterest > 0"
+                  class="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200/70 dark:border-amber-900/50 text-xs text-amber-800 dark:text-amber-200 space-y-0.5 tabular-nums"
                 >
-                  Щомісячні відсотки:
-                  <strong>~{{ formatMoney(estimatedMonthlyInterest, form.currency, { decimals: 0 }) }}/міс</strong>
-                  <span class="opacity-80"> (~{{ formatMoney(estimatedMonthlyInterest * 12, form.currency, { decimals: 0 }) }}/рік)</span>
+                  <div>
+                    Мін. платіж:
+                    <strong>~{{ formatMoney(estimatedEffectiveMinPayment, form.currency, { decimals: 0 }) }}/міс</strong>
+                    <span class="opacity-85">
+                      (з них ~{{ formatMoney(estimatedMonthlyInterest, form.currency, { decimals: 0 }) }} відсотки)
+                    </span>
+                  </div>
+                  <div v-if="estimatedMonthlyInterest > 0" class="text-[11px] opacity-80">
+                    Переплата по відсотках за рік: ~{{ formatMoney(estimatedMonthlyInterest * 12, form.currency, { decimals: 0 }) }}
+                  </div>
                 </div>
               </template>
             </div>
