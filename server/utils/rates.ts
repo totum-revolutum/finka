@@ -1,6 +1,6 @@
 import type { ExchangeRates } from '~/types/finance'
 
-const CACHE_TTL_MS = 10 * 60 * 1000 // 10 minutes in-memory cache
+const CACHE_TTL_MS = 30 * 60 * 1000 // 30 minutes server-side memory cache
 
 let cachedRates: ExchangeRates | null = null
 let cachedAt = 0
@@ -29,60 +29,100 @@ const DEFAULT_FALLBACK: ExchangeRates = {
   updatedAt: new Date().toISOString(),
 }
 
+async function fetchMonoRates(): Promise<MonoRateItem[]> {
+  return await $fetch<MonoRateItem[]>(
+    'https://api.monobank.ua/bank/currency',
+    {
+      timeout: 5000,
+      headers: { Accept: 'application/json' },
+    },
+  )
+}
+
 async function fetchNbuRates(): Promise<Record<string, number>> {
   const data = await $fetch<NbuRateItem[]>(
     'https://bank.gov.ua/NBUStatService/v1/statdirectory/exchange?json',
-    { timeout: 6000 },
+    {
+      timeout: 5000,
+      headers: { Accept: 'application/json' },
+    },
   )
   const map: Record<string, number> = {}
   for (const item of data || []) {
-    if (item?.cc && typeof item.rate === 'number') {
+    if (item?.cc && typeof item.rate === 'number' && Number.isFinite(item.rate) && item.rate > 0) {
       map[item.cc.toUpperCase()] = Number(item.rate.toFixed(4))
     }
   }
   return map
 }
 
-async function fetchMonoRates(): Promise<MonoRateItem[]> {
-  return await $fetch<MonoRateItem[]>(
-    'https://api.monobank.ua/bank/currency',
-    { timeout: 6000 },
-  )
-}
-
+/**
+ * Free live USD/EUR/GBP/PLN -> UAH exchange rates service:
+ * 1. Primary: Monobank Public API (840/980 USD, 978/980 EUR) — uses rateSell for conversions.
+ * 2. Fallback: NBU Official Public API if Monobank fails or returns 429 Too Many Requests.
+ * 3. Server in-memory cache with 30-minute TTL; preserves last cached live rates if offline.
+ */
 export async function getLiveExchangeRates(): Promise<ExchangeRates> {
   const now = Date.now()
   if (cachedRates && now - cachedAt < CACHE_TTL_MS) {
     return cachedRates
   }
 
-  let nbuMap: Record<string, number> = {}
-  let monoList: MonoRateItem[] = []
-
-  const [nbuRes, monoRes] = await Promise.allSettled([
-    fetchNbuRates(),
-    fetchMonoRates(),
-  ])
-
-  if (nbuRes.status === 'fulfilled') {
-    nbuMap = nbuRes.value
-  }
-  if (monoRes.status === 'fulfilled' && Array.isArray(monoRes.value)) {
-    monoList = monoRes.value
-  }
-
   const UAH_ISO = 980
+  let monoList: MonoRateItem[] = []
+  let nbuMap: Record<string, number> = {}
+
+  // 1. Try Monobank Public API first
+  try {
+    const res = await fetchMonoRates()
+    if (Array.isArray(res) && res.length > 0) {
+      monoList = res
+    }
+  }
+  catch {
+    // Monobank failed or returned 429 -> fall back to NBU below
+  }
+
   const findMono = (codeA: number) =>
     monoList.find(m => m.currencyCodeA === codeA && m.currencyCodeB === UAH_ISO)
+
+  const monoUsd = findMono(840)
+  const monoEur = findMono(978)
+  const hasMonoPrimary = Boolean((monoUsd?.rateSell || monoUsd?.rateCross) && (monoEur?.rateSell || monoEur?.rateCross))
+
+  // 2. Fallback to NBU Public API if Monobank failed / 429 / missing primary pairs
+  if (!hasMonoPrimary) {
+    try {
+      nbuMap = await fetchNbuRates()
+    }
+    catch {
+      // NBU also unreachable
+    }
+  }
+
+  const hasNbuPrimary = Boolean(nbuMap.USD && nbuMap.EUR)
+
+  // 3. If both live sources failed, preserve last cached live rates (offline resilience)
+  if (!hasMonoPrimary && !hasNbuPrimary) {
+    if (cachedRates) {
+      return cachedRates
+    }
+    return {
+      ...DEFAULT_FALLBACK,
+      updatedAt: new Date().toISOString(),
+    }
+  }
+
+  const fallbackRef = cachedRates || DEFAULT_FALLBACK
 
   const buildPair = (code: 'USD' | 'EUR' | 'GBP' | 'PLN', isoNum: number) => {
     const mono = findMono(isoNum)
     const nbu = nbuMap[code]
-    const fallback = DEFAULT_FALLBACK[code]
+    const fb = fallbackRef[code]
 
-    const buy = mono?.rateBuy ?? mono?.rateCross ?? nbu ?? fallback.buy
-    const sell = mono?.rateSell ?? mono?.rateCross ?? (nbu ? Number((nbu * 1.008).toFixed(2)) : fallback.sell)
-    const official = nbu ?? mono?.rateCross ?? Number(((buy + sell) / 2).toFixed(2))
+    const buy = mono?.rateBuy ?? mono?.rateCross ?? nbu ?? fb.buy
+    const sell = mono?.rateSell ?? mono?.rateCross ?? nbu ?? fb.sell
+    const official = nbu ?? mono?.rateSell ?? mono?.rateCross ?? Number(((buy + sell) / 2).toFixed(2))
 
     return {
       buy: Number(buy.toFixed(2)),
@@ -91,15 +131,12 @@ export async function getLiveExchangeRates(): Promise<ExchangeRates> {
     }
   }
 
-  const hasMono = monoList.length > 0
-  const hasNbu = Object.keys(nbuMap).length > 0
-
   const result: ExchangeRates = {
     USD: buildPair('USD', 840),
     EUR: buildPair('EUR', 978),
     GBP: buildPair('GBP', 826),
     PLN: buildPair('PLN', 985),
-    source: hasMono ? 'monobank' : hasNbu ? 'nbu' : 'fallback',
+    source: hasMonoPrimary ? 'monobank' : 'nbu',
     updatedAt: new Date().toISOString(),
   }
 

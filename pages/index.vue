@@ -8,7 +8,6 @@ import {
   FileUp,
   MessageCircle,
   Pencil,
-  Percent,
   Plus,
   Trash2,
 } from 'lucide-vue-next'
@@ -111,96 +110,13 @@ const monthlyBillsUah = computed(() =>
 
 const totalDebtUah = computed(() => totalCreditUsedUah.value + totalInstallmentsRemainingUah.value)
 
-// Top actionable debt priority hint for the horizontal Debt banner
-const debtPriorityHint = computed<string | null>(() => {
-  const todayDay = new Date().getDate()
-  const daysUntil = (day: number | null | undefined) => {
-    const target = Number(day) || 25
-    return target >= todayDay ? target - todayDay : (30 - todayDay) + target
-  }
-
-  const creditCardsWithDebt = store.accounts.value
-    .map(acc => ({ acc, debtNative: getAccountDebtNative(acc) }))
-    .filter(x => x.debtNative > 0)
-
-  // 1. Urgent grace-period protection
-  const graceCards = creditCardsWithDebt
-    .filter(x => Boolean(x.acc.in_grace_period))
-    .sort((a, b) => daysUntil(a.acc.grace_due_day ?? a.acc.interest_day) - daysUntil(b.acc.grace_due_day ?? b.acc.interest_day))
-
-  if (graceCards.length > 0) {
-    const top = graceCards[0]
-    const dueDay = top.acc.grace_due_day ?? top.acc.interest_day ?? 25
-    const needed = Number(top.acc.grace_amount_needed) > 0 ? Number(top.acc.grace_amount_needed) : top.debtNative
-    return `Пріоритет: внести ${formatMoney(needed, top.acc.currency, { decimals: 0 })} на «${top.acc.name}» до ${dueDay}-го для збереження пільгового періоду`
-  }
-
-  // 2. Highest interest rate credit card (out of grace)
-  const highRateCards = creditCardsWithDebt
-    .filter(x => Number(x.acc.monthly_interest_rate) > 0)
-    .sort((a, b) =>
-      (Number(b.acc.monthly_interest_rate) - Number(a.acc.monthly_interest_rate))
-      || (toUah(b.debtNative, b.acc.currency) - toUah(a.debtNative, a.acc.currency)),
-    )
-
-  if (highRateCards.length > 0) {
-    const top = highRateCards[0]
-    const rate = Number(top.acc.monthly_interest_rate)
-    const monthlyIntUah = toUah((top.debtNative * rate) / 100, top.acc.currency)
-    return `Першою гаси «${top.acc.name}» (${rate}%/міс · ~${formatMoney(monthlyIntUah, 'UAH', { decimals: 0 })}/міс) після резерву на життя`
-  }
-
-  // 3. Paid installments (with monthly fee > 0)
-  const paidInstallments = store.installments.value
-    .filter(i => Number(i.remaining_amount) > 0 && Number(i.monthly_fee_pct) > 0)
-    .sort((a, b) => Number(b.monthly_fee_pct) - Number(a.monthly_fee_pct))
-
-  if (paidInstallments.length > 0) {
-    const top = paidInstallments[0]
-    return `Пріоритет: «${top.name}» (${top.monthly_fee_pct}%/міс, платіж ${top.payment_day}-го)`
-  }
-
-  // 4. Zero-percent installments
-  const zeroInstallments = store.installments.value
-    .filter(i => Number(i.remaining_amount) > 0)
-    .sort((a, b) => daysUntil(a.payment_day) - daysUntil(b.payment_day))
-
-  if (zeroInstallments.length > 0) {
-    const nextInst = zeroInstallments[0]
-    return `0% розстрочки плати за графіком (найближчий платіж ${nextInst.payment_day}-го — ${formatMoney(nextInst.monthly_payment, nextInst.currency, { decimals: 0 })})`
-  }
-
-  // 5. Fallback if credit card debt has 0% rate
-  if (creditCardsWithDebt.length > 0) {
-    const top = creditCardsWithDebt[0]
-    return `Пріоритет: поступово закривай мінус на «${top.acc.name}» із вільного залишку`
-  }
-
-  return null
-})
-
-// Current month planned reserved expenses (critical + very_important + important, unpaid)
-const currentMonthKey = computed(() => monthRange.value.start.slice(0, 7))
-const RESERVED_PRIORITIES = new Set(['critical', 'very_important', 'important'])
-
-const reservedPlannedUah = computed(() =>
-  Math.round(
-    store.plannedExpenses.value
-      .filter(p => p.month === currentMonthKey.value && !p.is_paid && RESERVED_PRIORITIES.has(p.priority))
-      .reduce((sum, p) => sum + toUah(Number(p.amount) || 0, p.currency), 0),
-  ),
+const ratesSourceLabel = computed(() =>
+  rates.value.source === 'monobank' ? 'Monobank' : rates.value.source === 'nbu' ? 'НБУ' : 'Резерв',
 )
 
-// Nearest upcoming unreceived planned income
-const nearestPlannedIncome = computed(() => {
-  const todayIso = new Date().toISOString().slice(0, 10)
-  const unreceived = store.plannedIncomes.value
-    .filter(i => !i.is_received)
-    .slice()
-    .sort((a, b) => a.expected_date.localeCompare(b.expected_date))
-  if (unreceived.length === 0) return null
-  return unreceived.find(i => i.expected_date.slice(0, 10) >= todayIso) || unreceived[0]
-})
+const ratesTooltip = computed(() =>
+  `${ratesSourceLabel.value}: USD купівля ${rates.value.USD.buy.toFixed(2)} / продаж ${rates.value.USD.sell.toFixed(2)} ₴ · EUR купівля ${rates.value.EUR.buy.toFixed(2)} / продаж ${rates.value.EUR.sell.toFixed(2)} ₴`,
+)
 
 const weekRange = computed(() => getWeekRange(new Date()))
 const monthRange = computed(() => getMonthRange(new Date()))
@@ -274,8 +190,14 @@ async function onSeedDemo() {
     <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
       <div>
         <h1 class="text-xl sm:text-2xl font-bold tracking-tight">Огляд</h1>
-        <p class="text-xs text-slate-500 dark:text-zinc-400">
-          USD {{ rates.USD.nbu }} ₴ · EUR {{ rates.EUR.nbu }} ₴
+        <p
+          class="text-xs text-slate-500 dark:text-zinc-400 inline-flex items-center gap-1.5 flex-wrap cursor-help tabular-nums"
+          :title="ratesTooltip"
+        >
+          <span>USD {{ rates.USD.sell.toFixed(2) }} ₴ · EUR {{ rates.EUR.sell.toFixed(2) }} ₴</span>
+          <span class="text-[10px] px-1.5 py-0.5 rounded-md bg-slate-100 dark:bg-zinc-800 text-slate-500 dark:text-zinc-400">
+            {{ ratesSourceLabel }}
+          </span>
         </p>
       </div>
 
@@ -438,71 +360,6 @@ async function onSeedDemo() {
           :monthly-bills-uah="monthlyBillsUah"
           :total-debt-uah="totalDebtUah"
         />
-      </div>
-    </div>
-
-    <!-- Slim Debt / Bills Pill with Top Priority Action Hint -->
-    <NuxtLink
-      v-if="totalDebtUah > 0 || monthlyBillsUah > 0"
-      to="/debts"
-      class="card-surface px-4 py-3 flex flex-col md:flex-row md:items-center justify-between gap-2 md:gap-4 hover:border-emerald-400/60 transition text-xs sm:text-sm"
-    >
-      <div class="flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-2.5 min-w-0 flex-1">
-        <div class="flex items-center gap-2 flex-wrap shrink-0">
-          <Percent class="w-4 h-4 text-amber-500 shrink-0" />
-          <span class="font-medium">
-            Борги та розстрочки: <strong class="text-amber-600 dark:text-amber-400 tabular-nums">{{ formatMoney(totalDebtUah, 'UAH', { decimals: 0 }) }}</strong>
-          </span>
-          <span v-if="monthlyCreditInterestUah > 0" class="text-xs text-slate-500 dark:text-zinc-400">
-            · ~{{ formatMoney(monthlyCreditInterestUah, 'UAH', { decimals: 0 }) }}/міс відсотків
-          </span>
-        </div>
-
-        <span
-          v-if="debtPriorityHint"
-          class="text-xs text-slate-600 dark:text-zinc-300 sm:border-l sm:border-slate-200 dark:sm:border-zinc-700 sm:pl-2.5 leading-snug"
-        >
-          {{ debtPriorityHint }}
-        </span>
-      </div>
-
-      <span class="text-xs font-semibold text-emerald-600 dark:text-emerald-400 shrink-0 self-start md:self-center">
-        План закриття →
-      </span>
-    </NuxtLink>
-
-    <!-- Compact 3-Number Row -->
-    <div class="grid grid-cols-2 sm:grid-cols-3 gap-2.5 sm:gap-3.5">
-      <div class="card-surface p-3.5">
-        <div class="text-[11px] sm:text-xs text-slate-500 dark:text-zinc-400">Місяць</div>
-        <div class="text-base sm:text-xl font-bold mt-0.5 tabular-nums">
-          {{ formatMoney(monthExpensesUah, 'UAH', { decimals: 0 }) }}
-        </div>
-      </div>
-
-      <NuxtLink
-        to="/plan"
-        class="card-surface p-3.5 hover:border-emerald-400/60 transition col-span-2 sm:col-span-1 order-last sm:order-none"
-      >
-        <div class="text-[11px] sm:text-xs text-slate-500 dark:text-zinc-400">Заброньовано (План)</div>
-        <div class="text-base sm:text-xl font-bold mt-0.5 tabular-nums text-indigo-600 dark:text-indigo-400">
-          {{ formatMoney(reservedPlannedUah, 'UAH', { decimals: 0 }) }}
-        </div>
-        <div class="text-[10px] sm:text-[11px] text-slate-500 dark:text-zinc-400 mt-1 truncate">
-          <template v-if="nearestPlannedIncome">
-            Найближчий дохід: {{ formatDateUk(nearestPlannedIncome.expected_date) }} ({{ formatMoney(toUah(nearestPlannedIncome.amount, nearestPlannedIncome.currency), 'UAH', { decimals: 0, showSign: true }) }})
-          </template>
-          <template v-else>
-            Очікуваний дохід не задано · додати →
-          </template>
-        </div>
-      </NuxtLink>
-
-      <div class="card-surface p-3.5">
-        <div class="text-[11px] sm:text-xs text-slate-500 dark:text-zinc-400">Дохід (міс)</div>
-        <div class="text-base sm:text-xl font-bold mt-0.5 text-emerald-600 dark:text-emerald-400 tabular-nums">
-          {{ formatMoney(monthIncomeUah, 'UAH', { decimals: 0, showSign: true }) }}
-        </div>
       </div>
     </div>
 

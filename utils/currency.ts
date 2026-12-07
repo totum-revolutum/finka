@@ -18,10 +18,10 @@ export function getRateToUahFromRates(
 ): number {
   const code = String(currency || 'UAH').toUpperCase()
   if (code === 'UAH') return 1
-  if (code === 'USD' || code === 'USDT') return rates.USD?.nbu || rates.USD?.sell || DEFAULT_EXCHANGE_RATES.USD.nbu
-  if (code === 'EUR') return rates.EUR?.nbu || rates.EUR?.sell || DEFAULT_EXCHANGE_RATES.EUR.nbu
-  if (code === 'GBP') return rates.GBP?.nbu || rates.GBP?.sell || DEFAULT_EXCHANGE_RATES.GBP.nbu
-  if (code === 'PLN') return rates.PLN?.nbu || rates.PLN?.sell || DEFAULT_EXCHANGE_RATES.PLN.nbu
+  if (code === 'USD' || code === 'USDT') return rates.USD?.sell || rates.USD?.nbu || DEFAULT_EXCHANGE_RATES.USD.sell
+  if (code === 'EUR') return rates.EUR?.sell || rates.EUR?.nbu || DEFAULT_EXCHANGE_RATES.EUR.sell
+  if (code === 'GBP') return rates.GBP?.sell || rates.GBP?.nbu || DEFAULT_EXCHANGE_RATES.GBP.sell
+  if (code === 'PLN') return rates.PLN?.sell || rates.PLN?.nbu || DEFAULT_EXCHANGE_RATES.PLN.sell
   return 1
 }
 

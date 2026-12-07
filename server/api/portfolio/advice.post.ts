@@ -5,6 +5,7 @@ import { buildFinancialSnapshot } from '~/server/utils/financialSnapshot'
 import { FINANCE_COACH_SYSTEM_INSTRUCTION, generateJsonWithFallback, getGeminiClient } from '~/server/utils/gemini'
 import { enforceRateLimit } from '~/server/utils/rateLimit'
 import { wrapExternalData } from '~/server/utils/validation'
+import { toUAH } from '~/utils/currency'
 
 export default defineEventHandler(async (event): Promise<PortfolioAdvice> => {
   const { userId, client } = await requireAuthUser(event)
@@ -18,19 +19,9 @@ export default defineEventHandler(async (event): Promise<PortfolioAdvice> => {
   const assets = assetsRes.data || []
   const { rates } = snap
 
-  const rateToUah = (ccy: string) => {
-    const code = (ccy || 'UAH').toUpperCase()
-    if (code === 'UAH') return 1
-    if (code === 'USD' || code === 'USDT') return rates.USD.nbu
-    if (code === 'EUR') return rates.EUR.nbu
-    if (code === 'GBP') return rates.GBP.nbu
-    if (code === 'PLN') return rates.PLN.nbu
-    return 1
-  }
-
   const portfolioItems = assets.map((a: any) => {
     const valueNative = Number(a.quantity) * Number(a.current_price)
-    const valueUah = Number((valueNative * rateToUah(a.currency)).toFixed(2))
+    const valueUah = toUAH(valueNative, a.currency, rates)
     return {
       type: a.asset_type,
       ticker: a.ticker || a.currency,
