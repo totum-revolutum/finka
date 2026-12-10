@@ -29,6 +29,7 @@ const form = reactive({
   account_id: '' as string,
   to_account_id: '' as string,
   category_id: '' as string,
+  planned_expense_id: '' as string,
   merchant: '',
   description: '',
   date: toIsoDateOnly(new Date()),
@@ -37,6 +38,13 @@ const form = reactive({
 const filteredCategories = computed(() =>
   store.categories.value.filter(c => c.type === form.type),
 )
+
+const monthPlannedEnvelopes = computed(() => {
+  const monthKey = String(form.date || '').slice(0, 7)
+  return store.plannedExpenses.value.filter(
+    p => p.month === monthKey && (!p.is_paid || p.id === form.planned_expense_id),
+  )
+})
 
 const fromAccount = computed(() =>
   store.accounts.value.find(a => a.id === form.account_id) || null,
@@ -113,6 +121,7 @@ watch(() => [props.open, props.transaction], () => {
     form.account_id = props.transaction.account_id || store.accounts.value[0]?.id || ''
     form.to_account_id = ''
     form.category_id = props.transaction.category_id || ''
+    form.planned_expense_id = props.transaction.planned_expense_id || ''
     form.merchant = props.transaction.merchant || ''
     form.description = props.transaction.description || ''
     form.date = String(props.transaction.occurred_at || '').slice(0, 10) || toIsoDateOnly(new Date())
@@ -129,6 +138,7 @@ watch(() => [props.open, props.transaction], () => {
     form.to_account_id = store.accounts.value[1]?.id || ''
     form.currency = store.accounts.value[0]?.currency || 'UAH'
     form.category_id = filteredCategories.value[0]?.id || ''
+    form.planned_expense_id = ''
   }
 })
 
@@ -144,6 +154,7 @@ watch(() => form.type, () => {
   }
   if (!filteredCategories.value.some(c => c.id === form.category_id)) {
     form.category_id = filteredCategories.value[0]?.id || ''
+    form.planned_expense_id = ''
   }
 })
 
@@ -200,6 +211,7 @@ async function submit() {
         merchant: form.merchant.trim() || null,
         description: form.description.trim() || form.merchant.trim() || 'Операція',
         occurred_at: new Date(`${form.date}T12:00:00`).toISOString(),
+        planned_expense_id: form.type === 'expense' ? (form.planned_expense_id || null) : null,
       })
     }
     else if (form.type === 'transfer') {
@@ -230,6 +242,7 @@ async function submit() {
         merchant: form.merchant.trim() || undefined,
         description: form.description.trim() || form.merchant.trim() || 'Ручна операція',
         occurred_at: new Date(`${form.date}T12:00:00`).toISOString(),
+        planned_expense_id: form.type === 'expense' ? (form.planned_expense_id || null) : null,
         source: 'manual',
       })
     }
@@ -413,6 +426,16 @@ async function submit() {
                 <label class="block text-xs text-slate-500 mb-1">Дата</label>
                 <input v-model="form.date" type="date" required class="input-base">
               </div>
+            </div>
+
+            <div v-if="form.type === 'expense' && monthPlannedEnvelopes.length > 0">
+              <label class="block text-xs text-slate-500 mb-1">Прив'язати до пункту плану (конверт)</label>
+              <select v-model="form.planned_expense_id" class="input-base">
+                <option value="">Не прив'язувати вручну (або за тегом)</option>
+                <option v-for="plan in monthPlannedEnvelopes" :key="plan.id" :value="plan.id">
+                  {{ plan.title }} ({{ formatMoney(plan.amount, plan.currency, { decimals: 0 }) }})
+                </option>
+              </select>
             </div>
 
             <div>

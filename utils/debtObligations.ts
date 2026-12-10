@@ -154,8 +154,9 @@ export function computeDebtObligations(params: {
   toUah: (amount: number, currency: string) => number
   paidKeys?: Set<string>
   refDate?: Date
+  plannedRemainingUahById?: Map<string, number>
 }): UnifiedDebtObligations {
-  const { accounts, installments, recurringBills, plannedExpenses, toUah, paidKeys } = params
+  const { accounts, installments, recurringBills, plannedExpenses, toUah, paidKeys, plannedRemainingUahById } = params
   const refDate = params.refDate || new Date()
   const currentMonthKey = `${refDate.getFullYear()}-${String(refDate.getMonth() + 1).padStart(2, '0')}`
 
@@ -294,31 +295,40 @@ export function computeDebtObligations(params: {
     })
   }
 
-  // 4. Critical planned expenses for the current month
+  // 4. Critical planned expenses for the current month (envelope-aware: subtracts only remaining unspent limit)
   const lastDayOfCurrentMonth = new Date(refDate.getFullYear(), refDate.getMonth() + 1, 0).getDate()
   for (const plan of plannedExpenses) {
     if (plan.month !== currentMonthKey || plan.priority !== 'critical') continue
     const amountNative = Number(plan.amount) || 0
     if (amountNative <= 0) continue
 
+    const fullUah = Math.round(toUah(amountNative, plan.currency))
+    const hasEnvelopeRemaining = plannedRemainingUahById?.has(plan.id) ?? false
+    const remainingUah = hasEnvelopeRemaining ? Math.max(0, Math.round(plannedRemainingUahById!.get(plan.id)!)) : fullUah
     const due = buildUpcomingDueDate(lastDayOfCurrentMonth, refDate)
-    const isPaid = Boolean(plan.is_paid)
+    const isEffectivelyPaid = Boolean(plan.is_paid) || (hasEnvelopeRemaining && remainingUah <= 0)
+    const effectiveUah = isEffectivelyPaid ? fullUah : remainingUah
+    const effectiveNative = isEffectivelyPaid || fullUah <= 0
+      ? amountNative
+      : Number(((amountNative * effectiveUah) / fullUah).toFixed(2))
 
     deadlines.push({
       key: `plan:${plan.id}`,
       source: 'planned_critical',
       sourceId: plan.id,
-      title: `${plan.title} — критичний план`,
+      title: !isEffectivelyPaid && hasEnvelopeRemaining && remainingUah < fullUah
+        ? `${plan.title} — залишок конверта`
+        : `${plan.title} — критичний план`,
       productName: plan.title,
-      amount: amountNative,
+      amount: effectiveNative,
       currency: plan.currency,
-      amountUah: Math.round(toUah(amountNative, plan.currency)),
+      amountUah: effectiveUah,
       dueDay: lastDayOfCurrentMonth,
       dueDateIso: due.iso,
       dueDateLabel: due.label,
       daysUntil: due.daysUntil,
-      isUrgent: !isPaid && due.daysUntil <= 5,
-      isPaid,
+      isUrgent: !isEffectivelyPaid && due.daysUntil <= 5,
+      isPaid: isEffectivelyPaid,
       ratePct: 0,
       isZeroInterest: true,
       isGraceDeadline: false,

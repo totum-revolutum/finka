@@ -9,19 +9,23 @@ import {
   MessageCircle,
   Pencil,
   Plus,
+  Receipt,
   Repeat,
+  Tag,
   Trash2,
   TrendingUp,
+  Unlink,
   Wallet,
 } from 'lucide-vue-next'
 import type { PlannedExpense, PlannedIncome, PlannedPriority, RecurringBill } from '~/types/finance'
 import { computeDebtObligations } from '~/utils/debtObligations'
 import { computeIncomeWindowMath } from '~/utils/financeWindow'
 import { formatDateUk, formatMoney } from '~/utils/format'
+import { computePlannedEnvelopesMap, type PlannedEnvelopeProgress } from '~/utils/plannedEnvelopes'
 import { PLANNED_PRIORITIES } from '~/utils/priorities'
 
 const store = useFinanceStore()
-const { toUah } = useRates()
+const { toUah, txToUah } = useRates()
 const { askFromAnywhere } = useAiChat()
 const { getPaidSet, isKeyPaid, toggleKeyPaid } = useMonthlyPaidKeys()
 
@@ -44,6 +48,7 @@ const collapsed = reactive<Record<PlannedPriority, boolean>>({
   optional: false,
   want: false,
 })
+const expandedEnvelopes = reactive<Record<string, boolean>>({})
 
 function shiftMonth(delta: number) {
   const [y, m] = selectedMonth.value.split('-').map(Number)
@@ -92,6 +97,47 @@ const monthItems = computed(() =>
   store.plannedExpenses.value.filter(p => p.month === selectedMonth.value),
 )
 
+// Envelope progress map for all planned expenses in the selected month
+const envelopeMap = computed(() =>
+  computePlannedEnvelopesMap({
+    plannedExpenses: monthItems.value,
+    transactions: store.transactions.value,
+    categories: store.categories.value,
+    toUah,
+    getTxUah: txToUah,
+  }),
+)
+
+const plannedRemainingUahById = computed(() => {
+  const map = new Map<string, number>()
+  for (const [id, env] of envelopeMap.value.entries()) {
+    map.set(id, env.remainingUah)
+  }
+  return map
+})
+
+function getEnvelope(item: PlannedExpense): PlannedEnvelopeProgress {
+  const existing = envelopeMap.value.get(item.id)
+  if (existing) return existing
+  const limitUah = Math.max(0, Math.round(toUah(item.amount, item.currency)))
+  return {
+    planId: item.id,
+    limitUah,
+    spentUah: 0,
+    remainingUah: item.is_paid ? 0 : limitUah,
+    overspentUah: 0,
+    progressPct: 0,
+    isEnvelope: Boolean(item.linked_tag),
+    isFullySpent: false,
+    linkedTag: item.linked_tag || null,
+    transactions: [],
+  }
+}
+
+async function unlinkTransactionFromEnvelope(txId: string) {
+  await store.updateTransaction(txId, { planned_expense_id: null })
+}
+
 // Active mandatory monthly payments from Debts -> "Обов'язкові" auto-carry over into 🔴 Критичні every month
 const activeRecurringBills = computed(() =>
   store.recurringBills.value
@@ -106,7 +152,8 @@ const grouped = computed(() =>
     const recurringBills = meta.key === 'critical' ? activeRecurringBills.value : []
 
     const itemsTotalUah = items.reduce((s, i) => s + toUah(i.amount, i.currency), 0)
-    const itemsUnpaidUah = items.filter(i => !i.is_paid).reduce((s, i) => s + toUah(i.amount, i.currency), 0)
+    // Subtract only the REMAINING unspent limit of each planned envelope (eliminates double deduction!)
+    const itemsUnpaidUah = items.reduce((s, i) => s + getEnvelope(i).remainingUah, 0)
 
     const recurringTotalUah = recurringBills.reduce((s, b) => s + toUah(b.amount, b.currency), 0)
     const recurringUnpaidUah = recurringBills
@@ -174,6 +221,7 @@ const monthObligations = computed(() =>
     toUah,
     paidKeys: getPaidSet(selectedMonth.value),
     refDate: selectedMonthRefDate.value,
+    plannedRemainingUahById: plannedRemainingUahById.value,
   }),
 )
 
@@ -567,41 +615,169 @@ function openEditBill(bill: RecurringBill) {
             <li
               v-for="item in group.items"
               :key="item.id"
-              class="px-4 py-3 flex items-center justify-between gap-2.5"
-              :class="item.is_paid ? 'opacity-55' : ''"
+              class="px-4 py-3 space-y-2.5"
+              :class="item.is_paid ? 'opacity-65' : ''"
             >
-              <label class="flex items-center gap-2.5 min-w-0 flex-1 cursor-pointer">
-                <input
-                  type="checkbox"
-                  :checked="item.is_paid"
-                  class="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 shrink-0"
-                  @change="store.togglePlannedPaid(item)"
+              <div class="flex items-center justify-between gap-2.5">
+                <label
+                  class="flex items-center gap-2.5 min-w-0 flex-1 cursor-pointer"
+                  :title="item.is_paid ? 'Відновити пункт плану' : 'Закрити конверт достроково (звільнити залишок)'"
                 >
-                <div class="min-w-0">
-                  <div class="text-sm font-medium truncate" :class="item.is_paid ? 'line-through text-slate-400' : ''">
-                    {{ item.title }}
+                  <input
+                    type="checkbox"
+                    :checked="item.is_paid"
+                    :title="item.is_paid ? 'Відновити пункт плану' : 'Закрити конверт достроково (звільнити залишок)'"
+                    class="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 shrink-0"
+                    @change="store.togglePlannedPaid(item)"
+                  >
+                  <div class="min-w-0">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <span class="text-sm font-medium truncate" :class="item.is_paid ? 'line-through text-slate-400' : ''">
+                        {{ item.title }}
+                      </span>
+                      <span
+                        v-if="getEnvelope(item).linkedTag"
+                        class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-semibold bg-violet-500/15 text-violet-700 dark:text-violet-300 shrink-0"
+                      >
+                        <Tag class="w-2.5 h-2.5" />
+                        <span>#{{ getEnvelope(item).linkedTag }}</span>
+                      </span>
+                    </div>
+                    <div v-if="item.is_paid" class="text-[10px] text-emerald-600 dark:text-emerald-400 mt-0.5">
+                      Закрито (залишок звільнено)
+                    </div>
                   </div>
-                  <div v-if="item.is_paid" class="text-[10px] text-emerald-600 dark:text-emerald-400">
-                    Оплачено (не враховується в залишку)
-                  </div>
-                </div>
-              </label>
+                </label>
 
-              <div class="flex items-center gap-1.5 shrink-0">
-                <div class="text-right mr-1">
-                  <div class="font-semibold text-sm tabular-nums">
-                    {{ formatMoney(item.amount, item.currency, { decimals: item.currency === 'UAH' ? 0 : 2 }) }}
+                <div class="flex items-center gap-1.5 shrink-0">
+                  <div class="text-right mr-1">
+                    <div class="font-semibold text-sm tabular-nums">
+                      {{ formatMoney(item.amount, item.currency, { decimals: item.currency === 'UAH' ? 0 : 2 }) }}
+                    </div>
+                    <div v-if="item.currency !== 'UAH'" class="text-[10px] text-slate-400 tabular-nums">
+                      ≈ {{ formatMoney(toUah(item.amount, item.currency), 'UAH', { decimals: 0 }) }}
+                    </div>
                   </div>
-                  <div v-if="item.currency !== 'UAH'" class="text-[10px] text-slate-400 tabular-nums">
-                    ≈ {{ formatMoney(toUah(item.amount, item.currency), 'UAH', { decimals: 0 }) }}
+                  <button type="button" class="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-zinc-800" @click="openEditExpense(item)">
+                    <Pencil class="w-3.5 h-3.5" />
+                  </button>
+                  <button type="button" class="p-1.5 rounded-lg text-slate-400 hover:text-rose-500" @click="store.deletePlannedExpense(item.id)">
+                    <Trash2 class="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              <!-- Envelope progress bar & remaining/overspent badges -->
+              <div
+                v-if="getEnvelope(item).isEnvelope"
+                class="pl-6 space-y-2"
+              >
+                <div class="h-1.5 w-full rounded-full bg-slate-100 dark:bg-zinc-800 overflow-hidden">
+                  <div
+                    class="h-full rounded-full transition-all duration-300"
+                    :class="
+                      getEnvelope(item).overspentUah > 0
+                        ? 'bg-rose-500'
+                        : getEnvelope(item).progressPct >= 85
+                          ? 'bg-amber-500'
+                          : 'bg-emerald-500'
+                    "
+                    :style="{ width: `${getEnvelope(item).progressPct}%` }"
+                  />
+                </div>
+
+                <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] tabular-nums">
+                  <span class="text-slate-500 dark:text-zinc-400">
+                    Витрачено:
+                    <strong class="text-slate-700 dark:text-zinc-200">{{ formatMoney(getEnvelope(item).spentUah, 'UAH', { decimals: 0 }) }}</strong>
+                    із {{ formatMoney(getEnvelope(item).limitUah, 'UAH', { decimals: 0 }) }}
+                  </span>
+
+                  <div class="flex items-center gap-1.5">
+                    <span
+                      v-if="getEnvelope(item).overspentUah > 0"
+                      class="px-2 py-0.5 rounded-md font-semibold bg-rose-500/15 text-rose-700 dark:text-rose-300"
+                    >
+                      Перевитрата: +{{ formatMoney(getEnvelope(item).overspentUah, 'UAH', { decimals: 0 }) }}
+                    </span>
+                    <span
+                      v-else-if="item.is_paid"
+                      class="px-2 py-0.5 rounded-md font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                    >
+                      Конверт закрито
+                    </span>
+                    <span
+                      v-else
+                      class="px-2 py-0.5 rounded-md font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                    >
+                      Залишилось: {{ formatMoney(getEnvelope(item).remainingUah, 'UAH', { decimals: 0 }) }}
+                    </span>
+
+                    <button
+                      v-if="getEnvelope(item).transactions.length > 0"
+                      type="button"
+                      class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-slate-100 dark:bg-zinc-800 text-slate-600 dark:text-zinc-300 hover:bg-slate-200/80 dark:hover:bg-zinc-700 transition"
+                      @click="expandedEnvelopes[item.id] = !expandedEnvelopes[item.id]"
+                    >
+                      <Receipt class="w-3 h-3" />
+                      <span>Чеки ({{ getEnvelope(item).transactions.length }})</span>
+                      <ChevronUp v-if="expandedEnvelopes[item.id]" class="w-3 h-3" />
+                      <ChevronDown v-else class="w-3 h-3" />
+                    </button>
                   </div>
                 </div>
-                <button type="button" class="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-zinc-800" @click="openEditExpense(item)">
-                  <Pencil class="w-3.5 h-3.5" />
-                </button>
-                <button type="button" class="p-1.5 rounded-lg text-slate-400 hover:text-rose-500" @click="store.deletePlannedExpense(item.id)">
-                  <Trash2 class="w-3.5 h-3.5" />
-                </button>
+
+                <!-- Expandable Linked Transactions List -->
+                <div
+                  v-if="expandedEnvelopes[item.id] && getEnvelope(item).transactions.length > 0"
+                  class="rounded-xl border border-slate-200/70 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/50 divide-y divide-slate-200/60 dark:divide-zinc-800/80 overflow-hidden"
+                >
+                  <div
+                    v-for="tx in getEnvelope(item).transactions"
+                    :key="tx.id"
+                    class="px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                  >
+                    <div class="min-w-0 flex-1">
+                      <div class="flex items-center gap-1.5 flex-wrap">
+                        <span class="font-medium text-slate-700 dark:text-zinc-200 truncate">{{ tx.title }}</span>
+                        <span
+                          class="px-1.5 py-0.5 rounded text-[9px] font-semibold shrink-0"
+                          :class="
+                            tx.matchedBy === 'direct'
+                              ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                              : 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
+                          "
+                        >
+                          {{ tx.matchedBy === 'direct' ? 'вручну' : 'за тегом' }}
+                        </span>
+                      </div>
+                      <div class="text-[10px] text-slate-400 truncate mt-0.5">
+                        {{ formatDateUk(tx.occurred_at) }}
+                        <span v-if="tx.description && tx.description !== tx.title"> · {{ tx.description }}</span>
+                      </div>
+                    </div>
+
+                    <div class="flex items-center gap-1.5 shrink-0">
+                      <div class="text-right tabular-nums">
+                        <div class="font-semibold text-slate-700 dark:text-zinc-200">
+                          {{ formatMoney(tx.amount, tx.currency, { decimals: tx.currency === 'UAH' ? 0 : 2 }) }}
+                        </div>
+                        <div v-if="tx.currency !== 'UAH'" class="text-[10px] text-slate-400">
+                          ≈ {{ formatMoney(tx.amountUah, 'UAH', { decimals: 0 }) }}
+                        </div>
+                      </div>
+                      <button
+                        v-if="tx.matchedBy === 'direct'"
+                        type="button"
+                        class="p-1 rounded-md text-slate-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition"
+                        title="Відв'язати чек від цього конверта"
+                        @click="unlinkTransactionFromEnvelope(tx.id)"
+                      >
+                        <Unlink class="w-3 h-3" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
               </div>
             </li>
           </ul>

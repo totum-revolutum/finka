@@ -264,9 +264,18 @@ CREATE TABLE IF NOT EXISTS public.planned_expenses (
                    CHECK (priority IN ('critical', 'very_important', 'important', 'optional', 'want')),
   is_paid          BOOLEAN NOT NULL DEFAULT FALSE,
   wishlist_item_id UUID REFERENCES public.wishlist_items(id) ON DELETE SET NULL,
+  linked_tag       TEXT DEFAULT NULL,
   created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE public.transactions
+  ADD COLUMN IF NOT EXISTS planned_expense_id UUID DEFAULT NULL
+    REFERENCES public.planned_expenses(id) ON DELETE SET NULL;
+
+CREATE INDEX IF NOT EXISTS idx_transactions_planned_expense_id
+  ON public.transactions (planned_expense_id)
+  WHERE planned_expense_id IS NOT NULL;
 
 CREATE INDEX IF NOT EXISTS idx_planned_expenses_user_month
   ON public.planned_expenses (user_id, month, priority);

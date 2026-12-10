@@ -15,9 +15,10 @@ import type { DebtPayoffPlan, Installment, RecurringBill } from '~/types/finance
 import { computeDebtObligations, getMonthLocativeUk, type MonthlyDebtDeadline } from '~/utils/debtObligations'
 import { computeIncomeWindowMath } from '~/utils/financeWindow'
 import { formatDateUk, formatMoney, formatNumbersInText } from '~/utils/format'
+import { computePlannedEnvelopesMap } from '~/utils/plannedEnvelopes'
 
 const store = useFinanceStore()
-const { toUah } = useRates()
+const { toUah, txToUah } = useRates()
 const { openCreateAccount, openEditAccount } = useAccountModal()
 const { getPaidSet, toggleKeyPaid, markKeyPaid } = useMonthlyPaidKeys()
 
@@ -44,7 +45,25 @@ const creditCards = computed(() =>
   store.accounts.value.filter(a => (a.credit_limit || 0) > 0 || (a.credit_used || 0) > 0 || a.balance < 0),
 )
 
-// SINGLE SOURCE OF TRUTH (shared identically with server/utils/financialSnapshot.ts)
+const plannedEnvelopesMap = computed(() =>
+  computePlannedEnvelopesMap({
+    plannedExpenses: store.plannedExpenses.value,
+    transactions: store.transactions.value,
+    categories: store.categories.value,
+    toUah,
+    getTxUah: txToUah,
+  }),
+)
+
+const plannedRemainingUahById = computed(() => {
+  const map = new Map<string, number>()
+  for (const [id, env] of plannedEnvelopesMap.value.entries()) {
+    map.set(id, env.remainingUah)
+  }
+  return map
+})
+
+// SINGLE SOURCE OF TRUTH (shared identically with server/utils/financeCalculator.ts)
 const obligations = computed(() =>
   computeDebtObligations({
     accounts: store.accounts.value,
@@ -53,6 +72,7 @@ const obligations = computed(() =>
     plannedExpenses: store.plannedExpenses.value,
     toUah,
     paidKeys: currentMonthPaidSet.value,
+    plannedRemainingUahById: plannedRemainingUahById.value,
   }),
 )
 
@@ -124,7 +144,7 @@ const liveFunnel = computed(() => {
   const unpaidNonCritical = Math.round(
     store.plannedExpenses.value
       .filter(p => p.month === currentMonthKey && !p.is_paid && (p.priority === 'very_important' || p.priority === 'important'))
-      .reduce((s, p) => s + toUah(p.amount, p.currency), 0),
+      .reduce((s, p) => s + (plannedRemainingUahById.value.get(p.id) ?? toUah(p.amount, p.currency)), 0),
   )
 
   const windowMath = computeIncomeWindowMath({

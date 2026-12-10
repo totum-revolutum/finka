@@ -11,8 +11,9 @@ import {
   Tag,
   Trash2,
 } from 'lucide-vue-next'
-import type { Transaction, TransactionType } from '~/types/finance'
+import type { PlannedExpense, Transaction, TransactionType } from '~/types/finance'
 import { formatDateUk, formatMoney } from '~/utils/format'
+import { extractTransactionTags, normalizeEnvelopeTag } from '~/utils/plannedEnvelopes'
 
 const store = useFinanceStore()
 const { txToUah } = useRates()
@@ -60,9 +61,35 @@ const totals = computed(() => {
   return { expense, income }
 })
 
+const categoryNameMap = computed(() => {
+  const m = new Map<string, string>()
+  for (const c of store.categories.value) m.set(c.id, c.name)
+  return m
+})
+
+function getPlansForTransaction(tx: Transaction): PlannedExpense[] {
+  const txMonth = String(tx.occurred_at || '').slice(0, 7)
+  return store.plannedExpenses.value.filter(p => p.month === txMonth && (!p.is_paid || p.id === tx.planned_expense_id))
+}
+
+function getAutoMatchedPlanForTx(tx: Transaction): PlannedExpense | null {
+  if (tx.type !== 'expense' || tx.planned_expense_id) return null
+  const txMonth = String(tx.occurred_at || '').slice(0, 7)
+  const txTags = extractTransactionTags(tx, categoryNameMap.value)
+  if (txTags.size === 0) return null
+  return store.plannedExpenses.value.find(
+    p => p.month === txMonth && p.linked_tag && txTags.has(normalizeEnvelopeTag(p.linked_tag)),
+  ) || null
+}
+
 async function onChangeCategory(tx: Transaction, event: Event) {
   const categoryId = (event.target as HTMLSelectElement).value || null
   await store.updateTransaction(tx.id, { category_id: categoryId })
+}
+
+async function onChangePlannedExpense(tx: Transaction, event: Event) {
+  const plannedExpenseId = (event.target as HTMLSelectElement).value || null
+  await store.updateTransaction(tx.id, { planned_expense_id: plannedExpenseId })
 }
 
 async function onToggleTransfer(tx: Transaction) {
@@ -225,6 +252,18 @@ async function onDelete(id: string) {
                 >
                   PDF
                 </span>
+                <span
+                  v-if="tx.type === 'expense' && tx.planned_expense_id"
+                  class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-sky-500/15 text-sky-700 dark:text-sky-300"
+                >
+                  Конверт: {{ store.plannedExpenses.value.find(p => p.id === tx.planned_expense_id)?.title || 'План' }}
+                </span>
+                <span
+                  v-else-if="getAutoMatchedPlanForTx(tx)"
+                  class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-violet-500/15 text-violet-700 dark:text-violet-300"
+                >
+                  Авто-конверт: {{ getAutoMatchedPlanForTx(tx)?.title }}
+                </span>
               </div>
               <div class="text-xs text-slate-500 dark:text-zinc-400 truncate mt-0.5">
                 {{ formatDateUk(tx.occurred_at) }} · {{ store.getAccountById(tx.account_id)?.name || 'Рахунок' }}
@@ -242,6 +281,19 @@ async function onDelete(id: string) {
               <option value="">Без категорії</option>
               <option v-for="cat in store.categories.value" :key="cat.id" :value="cat.id">
                 {{ cat.name }}
+              </option>
+            </select>
+
+            <select
+              v-if="tx.type === 'expense' && getPlansForTransaction(tx).length > 0"
+              :value="tx.planned_expense_id || ''"
+              class="rounded-lg border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 py-1.5 text-xs max-w-[165px]"
+              title="Прив'язати до пункту плану"
+              @change="onChangePlannedExpense(tx, $event)"
+            >
+              <option value="">План: не прив'язано</option>
+              <option v-for="plan in getPlansForTransaction(tx)" :key="plan.id" :value="plan.id">
+                Конверт: {{ plan.title }}
               </option>
             </select>
 

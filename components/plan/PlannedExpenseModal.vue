@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { ListChecks, X } from 'lucide-vue-next'
+import { ListChecks, Tag, X } from 'lucide-vue-next'
 import type { CurrencyCode, PlannedExpense, PlannedPriority } from '~/types/finance'
+import { collectAvailableEnvelopeTags } from '~/utils/plannedEnvelopes'
 import { PLANNED_PRIORITIES } from '~/utils/priorities'
 
 const props = defineProps<{
@@ -25,9 +26,14 @@ const form = reactive({
   currency: 'UAH' as CurrencyCode,
   priority: 'important' as PlannedPriority,
   is_paid: false,
+  linked_tag: '',
   repeatMonthly: false,
   dueDay: 5,
 })
+
+const availableTags = computed(() =>
+  collectAvailableEnvelopeTags(store.categories.value, store.transactions.value),
+)
 
 watch(
   () => [props.open, props.item, props.defaultPriority],
@@ -40,6 +46,7 @@ watch(
       form.currency = props.item.currency
       form.priority = props.item.priority
       form.is_paid = props.item.is_paid
+      form.linked_tag = props.item.linked_tag || ''
       form.repeatMonthly = false
       form.dueDay = 5
     }
@@ -50,6 +57,7 @@ watch(
       form.currency = 'UAH'
       form.priority = props.defaultPriority || 'very_important'
       form.is_paid = false
+      form.linked_tag = ''
       form.repeatMonthly = false
       form.dueDay = 5
     }
@@ -86,6 +94,7 @@ async function handleSubmit() {
         priority: form.priority,
         is_paid: form.is_paid,
         wishlist_item_id: props.item?.wishlist_item_id || null,
+        linked_tag: form.linked_tag.trim() || null,
       })
     }
     emit('close')
@@ -170,6 +179,42 @@ async function handleSubmit() {
                 </span>
               </button>
             </div>
+          </div>
+
+          <div v-if="!form.repeatMonthly" class="space-y-1.5">
+            <label class="flex items-center gap-1.5 text-xs text-slate-500">
+              <Tag class="w-3.5 h-3.5 text-violet-500" />
+              <span>Авто-підтягування за тегом (конверт)</span>
+            </label>
+            <input
+              v-model="form.linked_tag"
+              type="text"
+              list="finka-envelope-tags-datalist"
+              placeholder="Напр. Подарунки, Авто, Здоров'я..."
+              class="input-base"
+            >
+            <datalist id="finka-envelope-tags-datalist">
+              <option v-for="t in availableTags" :key="t" :value="t" />
+            </datalist>
+            <div v-if="availableTags.length > 0" class="flex flex-wrap gap-1 pt-0.5">
+              <button
+                v-for="tag in availableTags.slice(0, 10)"
+                :key="tag"
+                type="button"
+                class="px-2 py-0.5 rounded-lg text-[10px] font-medium border transition"
+                :class="
+                  form.linked_tag.trim().toLowerCase() === tag.toLowerCase()
+                    ? 'bg-violet-600 text-white border-violet-600'
+                    : 'bg-slate-50 dark:bg-zinc-800/80 border-slate-200 dark:border-zinc-700 text-slate-600 dark:text-zinc-300 hover:border-violet-400'
+                "
+                @click="form.linked_tag = form.linked_tag.trim().toLowerCase() === tag.toLowerCase() ? '' : tag"
+              >
+                #{{ tag }}
+              </button>
+            </div>
+            <p class="text-[11px] text-slate-400 leading-snug">
+              Витрати цього місяця з такою категорією або #тегом автоматично зменшуватимуть залишок конверта (без подвійного списання).
+            </p>
           </div>
 
           <div

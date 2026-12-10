@@ -162,6 +162,7 @@ export interface Transaction {
   occurred_at: string
   tx_hash: string | null
   transfer_pair_id: string | null
+  planned_expense_id?: string | null
   source: 'manual' | 'pdf_import' | 'demo'
   is_demo: boolean
   metadata?: Record<string, unknown>
@@ -294,6 +295,7 @@ export interface PlannedExpense {
   priority: PlannedPriority
   is_paid: boolean
   wishlist_item_id: string | null
+  linked_tag?: string | null
   created_at?: string
 }
 

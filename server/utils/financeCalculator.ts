@@ -5,6 +5,7 @@ import { computeCreditCardMinPayment, computeDebtObligations, type MonthlyDebtDe
 import { buildDebtItems, compareDebtStrategies } from '~/utils/debtSimulator'
 import { computeIncomeWindowMath, type WindowObligationItem } from '~/utils/financeWindow'
 import { sanitizeShortLabel } from '~/utils/piiMasker'
+import { computePlannedEnvelopesMap } from '~/utils/plannedEnvelopes'
 
 export interface CreditCardCondition {
   label: string
@@ -60,11 +61,29 @@ export interface StrictFinancialSnapshot {
   mandatoryRemainingThisMonthUah: number
   monthlyDeadlines: MonthlyDebtDeadline[]
 
-  // Planned expenses, incomes & wishlist
+  // Planned expenses, envelopes, incomes & wishlist
   plannedRequiredUah: number
   plannedOptionalUah: number
   plannedWantUah: number
-  plannedByPriority: Record<PlannedPriority, Array<{ title: string; amountUah: number }>>
+  plannedByPriority: Record<PlannedPriority, Array<{
+    title: string
+    amountUah: number
+    limitUah: number
+    spentUah: number
+    remainingUah: number
+    linkedTag: string | null
+  }>>
+  activeEnvelopes: Array<{
+    title: string
+    priority: PlannedPriority
+    linkedTag: string | null
+    limitUah: number
+    spentUah: number
+    remainingUah: number
+    overspentUah: number
+    isPaid: boolean
+    transactionsCount: number
+  }>
   plannedIncomes: Array<{
     title: string
     amountUah: number
@@ -142,7 +161,7 @@ export async function calculateFinanceSnapshot(
     client.from('accounts').select('*').eq('user_id', userId).eq('is_archived', false),
     client.from('installments').select('*').eq('user_id', userId).eq('is_active', true),
     client.from('recurring_bills').select('*').eq('user_id', userId).eq('is_active', true),
-    client.from('transactions').select('type, amount, currency, exchange_rate, amount_uah, category_id, occurred_at').eq('user_id', userId).gte('occurred_at', cutoff60),
+    client.from('transactions').select('*').eq('user_id', userId).gte('occurred_at', cutoff60),
     client.from('categories').select('id, name').eq('user_id', userId),
     client.from('user_settings').select('*').eq('user_id', userId).maybeSingle(),
     client.from('planned_expenses').select('*').eq('user_id', userId).eq('month', currentMonthKey),
@@ -226,10 +245,23 @@ export async function calculateFinanceSnapshot(
 
   const monthlyLivingBudget = livingExpensesUah + holidayReserveUah
 
-  // 3. Unified Debt & Mandatory Obligations
+  // 3. Unified Debt, Planned Expense Envelopes & Mandatory Obligations
   const allMonthPlanned = (!planRes.error ? (planRes.data || []) : []) as PlannedExpense[]
   const unpaidPlanned = allMonthPlanned.filter(p => !p.is_paid)
   const activeWishlist = (!wishRes.error ? (wishRes.data || []) : []) as WishlistItem[]
+
+  const envelopeMap = computePlannedEnvelopesMap({
+    plannedExpenses: allMonthPlanned,
+    transactions: txs,
+    categories: (catRes.data || []) as Array<{ id: string; name: string }>,
+    toUah,
+    getTxUah: (t: any) => getTxAmountUah(t, rates),
+  })
+
+  const plannedRemainingUahById = new Map<string, number>()
+  for (const [planId, env] of envelopeMap.entries()) {
+    plannedRemainingUahById.set(planId, env.remainingUah)
+  }
 
   const paidKeySet = new Set<string>(Array.isArray(options?.paidDeadlineKeys) ? options!.paidDeadlineKeys : [])
   const unifiedObligations = computeDebtObligations({
@@ -240,6 +272,7 @@ export async function calculateFinanceSnapshot(
     toUah,
     paidKeys: paidKeySet,
     refDate: now,
+    plannedRemainingUahById,
   })
 
   const debtItems = buildDebtItems(accounts, installments, toUah)
@@ -251,7 +284,7 @@ export async function calculateFinanceSnapshot(
   )
   const monthlyCreditInterestUah = unifiedObligations.monthlyCreditInterestUah
 
-  const plannedByPriority: Record<PlannedPriority, Array<{ title: string; amountUah: number }>> = {
+  const plannedByPriority: StrictFinancialSnapshot['plannedByPriority'] = {
     critical: [],
     very_important: [],
     important: [],
@@ -261,13 +294,42 @@ export async function calculateFinanceSnapshot(
 
   for (const p of unpaidPlanned) {
     const prio = (p.priority in plannedByPriority ? p.priority : 'important') as PlannedPriority
+    const env = envelopeMap.get(p.id)
+    const limitUah = env ? env.limitUah : Math.round(toUah(Number(p.amount || 0), p.currency))
+    const spentUah = env ? env.spentUah : 0
+    const remainingUah = env ? env.remainingUah : limitUah
     plannedByPriority[prio].push({
       title: p.title,
-      amountUah: Math.round(toUah(Number(p.amount || 0), p.currency)),
+      amountUah: remainingUah,
+      limitUah,
+      spentUah,
+      remainingUah,
+      linkedTag: env?.linkedTag || p.linked_tag || null,
     })
   }
 
-  const sumPrio = (k: PlannedPriority) => plannedByPriority[k].reduce((s, x) => s + x.amountUah, 0)
+  const activeEnvelopes: StrictFinancialSnapshot['activeEnvelopes'] = allMonthPlanned
+    .map((p) => {
+      const env = envelopeMap.get(p.id)
+      const limitUah = env ? env.limitUah : Math.round(toUah(Number(p.amount || 0), p.currency))
+      const spentUah = env ? env.spentUah : 0
+      const remainingUah = env ? env.remainingUah : (p.is_paid ? 0 : limitUah)
+      const overspentUah = env ? env.overspentUah : 0
+      return {
+        title: p.title,
+        priority: p.priority,
+        linkedTag: env?.linkedTag || p.linked_tag || null,
+        limitUah,
+        spentUah,
+        remainingUah,
+        overspentUah,
+        isPaid: Boolean(p.is_paid),
+        transactionsCount: env ? env.transactions.length : 0,
+      }
+    })
+    .filter(e => Boolean(e.linkedTag) || e.spentUah > 0 || !e.isPaid)
+
+  const sumPrio = (k: PlannedPriority) => plannedByPriority[k].reduce((s, x) => s + x.remainingUah, 0)
   const plannedRequiredUah = sumPrio('critical') + sumPrio('very_important') + sumPrio('important')
   const unpaidNonCriticalRequiredUah = sumPrio('very_important') + sumPrio('important')
   const plannedOptionalUah = sumPrio('optional')
@@ -424,6 +486,7 @@ export async function calculateFinanceSnapshot(
     plannedOptionalUah,
     plannedWantUah,
     plannedByPriority,
+    activeEnvelopes,
     plannedIncomes,
     upcomingGuaranteedIncomeUah,
     upcomingExpectedIncomeUah,

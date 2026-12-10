@@ -136,11 +136,13 @@ export function useFinanceStore() {
         monthly_budget: c.monthly_budget != null ? Number(c.monthly_budget) : null,
       }))
       categoryRules.value = ruleRes.data || []
+      const localTxPlanLinks = readLocalStringMap(LOCAL_TX_PLAN_LINKS_KEY)
       transactions.value = (txRes.data || []).map((t: any) => ({
         ...t,
         amount: Number(t.amount),
         amount_uah: Number(t.amount_uah),
         exchange_rate: Number(t.exchange_rate),
+        planned_expense_id: t.planned_expense_id ?? localTxPlanLinks[t.id] ?? null,
       }))
       assets.value = (assetRes.data || []).map((a: any) => ({
         ...a,
@@ -193,11 +195,13 @@ export function useFinanceStore() {
           }))
         : []
 
+      const localPlanTags = readLocalStringMap(LOCAL_PLAN_TAGS_KEY)
       plannedExpenses.value = !planRes.error
         ? (planRes.data || []).map((p: any) => ({
             ...p,
             amount: Number(p.amount),
             is_paid: Boolean(p.is_paid),
+            linked_tag: p.linked_tag ?? localPlanTags[p.id] ?? null,
           }))
         : []
 
@@ -341,6 +345,7 @@ export function useFinanceStore() {
     merchant?: string
     description: string
     occurred_at: string
+    planned_expense_id?: string | null
     source?: 'manual' | 'pdf_import' | 'demo'
     tx_hash?: string | null
   }) {
@@ -373,6 +378,7 @@ export function useFinanceStore() {
         occurred_at: payload.occurred_at,
         tx_hash: txHash,
         transfer_pair_id: null,
+        planned_expense_id: payload.planned_expense_id || null,
         source: payload.source || 'manual',
         is_demo: true,
       }
@@ -387,25 +393,41 @@ export function useFinanceStore() {
       return normalized
     }
 
-    const { data, error: insErr } = await supabase
+    const txInsertPayload: Record<string, any> = {
+      user_id: uid,
+      account_id: payload.account_id,
+      category_id: payload.category_id,
+      type: payload.type,
+      amount,
+      currency: payload.currency,
+      amount_uah: amountUah,
+      exchange_rate: rate,
+      merchant: payload.merchant || null,
+      description: payload.description || payload.merchant || '',
+      occurred_at: payload.occurred_at,
+      tx_hash: payload.source === 'manual' ? `${txHash}-${Date.now()}` : txHash,
+      source: payload.source || 'manual',
+      ...(payload.planned_expense_id ? { planned_expense_id: payload.planned_expense_id } : {}),
+    }
+
+    let usedLocalTxPlanLinkFallback = false
+    let { data, error: insErr } = await supabase
       .from('transactions')
-      .insert({
-        user_id: uid,
-        account_id: payload.account_id,
-        category_id: payload.category_id,
-        type: payload.type,
-        amount,
-        currency: payload.currency,
-        amount_uah: amountUah,
-        exchange_rate: rate,
-        merchant: payload.merchant || null,
-        description: payload.description || payload.merchant || '',
-        occurred_at: payload.occurred_at,
-        tx_hash: payload.source === 'manual' ? `${txHash}-${Date.now()}` : txHash,
-        source: payload.source || 'manual',
-      })
+      .insert(txInsertPayload)
       .select('*')
       .single()
+
+    if (insErr && /planned_expense_id/i.test(String(insErr.message || ''))) {
+      usedLocalTxPlanLinkFallback = true
+      const { planned_expense_id: _omitPlanId, ...withoutPlanLink } = txInsertPayload
+      const retry = await supabase
+        .from('transactions')
+        .insert(withoutPlanLink)
+        .select('*')
+        .single()
+      data = retry.data
+      insErr = retry.error
+    }
 
     if (insErr) throw insErr
 
@@ -418,11 +440,16 @@ export function useFinanceStore() {
       }
     }
 
+    if (data?.id && payload.planned_expense_id) {
+      writeLocalStringMapEntry(LOCAL_TX_PLAN_LINKS_KEY, data.id, payload.planned_expense_id)
+    }
+
     const normalized: Transaction = {
       ...data,
       amount: Number(data.amount),
       amount_uah: Number(data.amount_uah),
       exchange_rate: Number(data.exchange_rate),
+      planned_expense_id: data.planned_expense_id ?? (usedLocalTxPlanLinkFallback ? (payload.planned_expense_id || null) : null),
     }
     transactions.value = [normalized, ...transactions.value].sort(
       (a, b) => new Date(b.occurred_at).getTime() - new Date(a.occurred_at).getTime(),
@@ -597,7 +624,7 @@ export function useFinanceStore() {
 
   async function updateTransaction(
     id: string,
-    patch: Partial<Pick<Transaction, 'category_id' | 'type' | 'merchant' | 'description' | 'account_id' | 'amount' | 'currency' | 'occurred_at'>>,
+    patch: Partial<Pick<Transaction, 'category_id' | 'type' | 'merchant' | 'description' | 'account_id' | 'amount' | 'currency' | 'occurred_at' | 'planned_expense_id'>>,
   ) {
     const prev = transactions.value.find(t => t.id === id)
     if (!prev) return
@@ -657,14 +684,32 @@ export function useFinanceStore() {
       return
     }
 
-    const { data, error: updErr } = await supabase
+    let usedLocalTxPlanLinkFallback = false
+    let { data, error: updErr } = await supabase
       .from('transactions')
       .update(dbPatch)
       .eq('id', id)
       .select('*')
       .single()
 
+    if (updErr && /planned_expense_id/i.test(String(updErr.message || ''))) {
+      usedLocalTxPlanLinkFallback = true
+      const { planned_expense_id: _omitPlanId, ...withoutPlanLink } = dbPatch
+      const retry = await supabase
+        .from('transactions')
+        .update(withoutPlanLink)
+        .eq('id', id)
+        .select('*')
+        .single()
+      data = retry.data
+      updErr = retry.error
+    }
+
     if (updErr) throw updErr
+
+    if (patch.planned_expense_id !== undefined) {
+      writeLocalStringMapEntry(LOCAL_TX_PLAN_LINKS_KEY, id, patch.planned_expense_id || null)
+    }
 
     if (financialImpactChanged) {
       // 1. Reverse previous impact on previous account
@@ -693,6 +738,9 @@ export function useFinanceStore() {
         amount: Number(data.amount),
         amount_uah: Number(data.amount_uah),
         exchange_rate: Number(data.exchange_rate),
+        planned_expense_id: patch.planned_expense_id !== undefined
+          ? (data.planned_expense_id ?? (usedLocalTxPlanLinkFallback ? (patch.planned_expense_id || null) : null))
+          : (data.planned_expense_id ?? transactions.value[idx].planned_expense_id ?? null),
       }
     }
   }
@@ -831,6 +879,38 @@ export function useFinanceStore() {
   }
 
   const LOCAL_MIN_PAY_KEY = 'finka-account-min-payments-v1'
+  const LOCAL_PLAN_TAGS_KEY = 'finka-plan-linked-tags-v1'
+  const LOCAL_TX_PLAN_LINKS_KEY = 'finka-tx-plan-links-v1'
+
+  function readLocalStringMap(storageKey: string): Record<string, string> {
+    if (!import.meta.client) return {}
+    try {
+      const raw = localStorage.getItem(storageKey)
+      if (!raw) return {}
+      const parsed = JSON.parse(raw)
+      return parsed && typeof parsed === 'object' ? parsed : {}
+    }
+    catch {
+      return {}
+    }
+  }
+
+  function writeLocalStringMapEntry(storageKey: string, id: string, value: string | null) {
+    if (!import.meta.client || !id) return
+    try {
+      const map = readLocalStringMap(storageKey)
+      if (value && value.trim()) {
+        map[id] = value.trim()
+      }
+      else {
+        delete map[id]
+      }
+      localStorage.setItem(storageKey, JSON.stringify(map))
+    }
+    catch {
+      // ignore storage errors
+    }
+  }
 
   function readLocalMinPayments(): Record<string, number> {
     if (!import.meta.client) return {}
@@ -1273,6 +1353,7 @@ export function useFinanceStore() {
     priority: PlannedPriority
     is_paid?: boolean
     wishlist_item_id?: string | null
+    linked_tag?: string | null
   }): Promise<PlannedExpense> {
     const uid = getUserId()
     if (!uid) throw new Error('Потрібна авторизація')
@@ -1282,6 +1363,10 @@ export function useFinanceStore() {
     if (!cleanTitle) throw new Error('Вкажи назву запланованої витрати')
     if (!Number.isFinite(cleanAmount) || cleanAmount <= 0) throw new Error('Сума має бути додатним числом')
 
+    const cleanTag = payload.linked_tag
+      ? String(payload.linked_tag).trim().replace(/^#+/, '').slice(0, 60) || null
+      : null
+
     const clean = {
       title: cleanTitle,
       amount: Number(cleanAmount.toFixed(2)),
@@ -1290,7 +1375,9 @@ export function useFinanceStore() {
       priority: payload.priority,
       is_paid: Boolean(payload.is_paid),
       wishlist_item_id: payload.wishlist_item_id || null,
+      linked_tag: cleanTag,
     }
+    const { linked_tag: _omitLinkedTag, ...cleanWithoutTag } = clean
 
     if (isDemoPreview.value) {
       if (payload.id) {
@@ -1306,36 +1393,73 @@ export function useFinanceStore() {
     }
 
     if (payload.id) {
-      const { data, error: err } = await supabase
+      let usedTagFallback = false
+      let { data, error: err } = await supabase
         .from('planned_expenses')
         .update(clean)
         .eq('id', payload.id)
         .select('*')
         .single()
+      if (err && /linked_tag/i.test(String(err.message || ''))) {
+        usedTagFallback = true
+        const retry = await supabase
+          .from('planned_expenses')
+          .update(cleanWithoutTag)
+          .eq('id', payload.id)
+          .select('*')
+          .single()
+        data = retry.data
+        err = retry.error
+      }
       if (err) {
         if (String(err.message || '').includes('planned_expenses')) {
           throw new Error('Виконайте міграцію supabase/migrations/20261130_wishlist_and_plan.sql у Supabase SQL Editor.')
         }
         throw err
       }
-      const normalized: PlannedExpense = { ...data, amount: Number(data.amount), is_paid: Boolean(data.is_paid) }
+      writeLocalStringMapEntry(LOCAL_PLAN_TAGS_KEY, payload.id, cleanTag)
+      const normalized: PlannedExpense = {
+        ...data,
+        amount: Number(data.amount),
+        is_paid: Boolean(data.is_paid),
+        linked_tag: data.linked_tag ?? (usedTagFallback ? cleanTag : null),
+      }
       const idx = plannedExpenses.value.findIndex(p => p.id === payload.id)
       if (idx !== -1) plannedExpenses.value[idx] = normalized
       return normalized
     }
 
-    const { data, error: err } = await supabase
+    let usedTagFallback = false
+    let { data, error: err } = await supabase
       .from('planned_expenses')
       .insert({ ...clean, user_id: uid })
       .select('*')
       .single()
+    if (err && /linked_tag/i.test(String(err.message || ''))) {
+      usedTagFallback = true
+      const retry = await supabase
+        .from('planned_expenses')
+        .insert({ ...cleanWithoutTag, user_id: uid })
+        .select('*')
+        .single()
+      data = retry.data
+      err = retry.error
+    }
     if (err) {
       if (String(err.message || '').includes('planned_expenses')) {
         throw new Error('Виконайте міграцію supabase/migrations/20261130_wishlist_and_plan.sql у Supabase SQL Editor.')
       }
       throw err
     }
-    const normalized: PlannedExpense = { ...data, amount: Number(data.amount), is_paid: Boolean(data.is_paid) }
+    if (data?.id) {
+      writeLocalStringMapEntry(LOCAL_PLAN_TAGS_KEY, data.id, cleanTag)
+    }
+    const normalized: PlannedExpense = {
+      ...data,
+      amount: Number(data.amount),
+      is_paid: Boolean(data.is_paid),
+      linked_tag: data.linked_tag ?? (usedTagFallback ? cleanTag : null),
+    }
     plannedExpenses.value.unshift(normalized)
     return normalized
   }
@@ -1357,7 +1481,15 @@ export function useFinanceStore() {
       const { error: err } = await supabase.from('planned_expenses').delete().eq('id', id)
       if (err) throw err
     }
+    writeLocalStringMapEntry(LOCAL_PLAN_TAGS_KEY, id, null)
     plannedExpenses.value = plannedExpenses.value.filter(p => p.id !== id)
+    // Detach any transactions that referenced this deleted plan
+    for (const tx of transactions.value) {
+      if (tx.planned_expense_id === id) {
+        tx.planned_expense_id = null
+        writeLocalStringMapEntry(LOCAL_TX_PLAN_LINKS_KEY, tx.id, null)
+      }
+    }
   }
 
   async function saveWishlistItem(payload: {

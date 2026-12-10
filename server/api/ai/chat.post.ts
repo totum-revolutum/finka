@@ -77,6 +77,11 @@ export default defineEventHandler(async (event) => {
     return { reply: buildDeterministicReply(), snapshot: snapshotMeta, modelUsed: 'strict-math' }
   }
 
+  const envelopeSummaryLines = snap.activeEnvelopes
+    .filter(e => e.spentUah > 0 || Boolean(e.linkedTag))
+    .map(e => `- «${e.title}»${e.linkedTag ? ` (тег: ${e.linkedTag})` : ''}: ліміт ${fmtSpace(e.limitUah)} ₴, уже витрачено ${fmtSpace(e.spentUah)} ₴, залишилось у конверті ${fmtSpace(e.remainingUah)} ₴${e.overspentUah > 0 ? ` (ПЕРЕВИТРАТА +${fmtSpace(e.overspentUah)} ₴)` : ''}${e.isPaid ? ' [конверт закрито]' : ''}`)
+    .join('\n')
+
   const chatSystemInstruction = `${FINANCE_COACH_SYSTEM_INSTRUCTION}
 
 РЕЖИМ ІНТЕРАКТИВНОГО ЧАТУ — МЕТОД «ВІКНО ДО НАЙБЛИЖЧОГО ДОХОДУ»:
@@ -95,7 +100,7 @@ export default defineEventHandler(async (event) => {
 - Усі неотримані гарантовані доходи місяця: +${fmtSpace(snap.upcomingGuaranteedIncomeUah)} ₴ (додатковий негарантований бонус: +${fmtSpace(snap.upcomingExpectedIncomeUah)} ₴)
 - Усі неоплачені обов'язкові платежі місяця: ${fmtSpace(snap.mandatoryRemainingThisMonthUah)} ₴
 - projectedFreeCashEndOfMonth (прогноз вільних грошей на кінець місяця після зарплат і всіх платежів): ${fmtSpace(snap.projectedFreeCashEndOfMonth)} ₴
-
+${envelopeSummaryLines ? `\nАКТИВНІ КОНВЕРТИ ПЛАНУ (у вільний залишок закладено лише НЕВИТРАЧЕНИЙ залишок конверта, без подвійного списання):\n${envelopeSummaryLines}\n` : ''}
 ЖОРСТКІ ПРАВИЛА ВІДПОВІДІ В ЧАТІ:
 1. Коли користувач питає, скільки може витратити на зустріч із друзями, подарунок, кафе чи покупку найближчими днями — СПИРАЙСЯ САМЕ НА freeCashUntilIncome (${fmtSpace(snap.freeCashUntilIncome)} ₴), а НЕ на залишок після витрат усього місяця!
 2. Пояснюй відповідь прозоро у 2–4 коротких реченнях за логікою:
@@ -111,8 +116,9 @@ ${wrapExternalData(JSON.stringify({
   creditCardConditions: snap.creditCardConditions,
   plannedIncomes: snap.plannedIncomes,
   plannedByPriority: snap.plannedByPriority,
+  activeEnvelopes: snap.activeEnvelopes,
   wishlistActive: snap.wishlistActive,
-}), 6000)}`
+}), 6500)}`
 
   const conversationContents = incoming.slice(-10).map(m => ({
     role: (m.role === 'assistant' ? 'model' : 'user') as 'user' | 'model',
