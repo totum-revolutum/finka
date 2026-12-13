@@ -12,7 +12,9 @@ const amount = ref<string>('')
 const description = ref<string>('')
 const selectedCategoryId = ref<string | null>(null)
 const selectedAccountId = ref<string | null>(null)
+const selectedPlanId = ref<string>('')
 const currency = ref<CurrencyCode>('UAH')
+const currentMonthKey = computed(() => new Date().toISOString().slice(0, 7))
 const currencyTouched = ref(false)
 const saving = ref(false)
 const formError = ref<string | null>(null)
@@ -46,6 +48,7 @@ watch(isCashModalOpen, (open) => {
   formError.value = null
   amount.value = ''
   description.value = ''
+  selectedPlanId.value = ''
   currencyTouched.value = false
 
   // Default to Cash account for 1-click cash expense
@@ -93,6 +96,7 @@ async function handleSubmit() {
       merchant: description.value.trim() || catName,
       description: description.value.trim() || catName,
       occurred_at: new Date().toISOString(),
+      planned_expense_id: selectedPlanId.value || null,
       source: 'manual',
     })
     closeQuickCash()
@@ -123,10 +127,10 @@ async function goToPdfImport() {
     >
       <div
         v-if="isCashModalOpen"
-        class="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50 backdrop-blur-sm p-0 sm:p-4"
+        class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm py-4"
         @click.self="closeQuickCash"
       >
-        <div class="w-full sm:max-w-md bg-white dark:bg-zinc-900 rounded-t-3xl sm:rounded-3xl border border-slate-200 dark:border-zinc-800 p-5 pb-safe shadow-2xl space-y-4 max-h-[92dvh] overflow-y-auto">
+        <div class="w-full max-w-md mx-4 bg-white dark:bg-zinc-900 rounded-2xl border border-slate-200 dark:border-zinc-800 p-6 shadow-2xl space-y-4 max-h-[90dvh] overflow-y-auto">
           <div class="flex items-center justify-between">
             <div class="flex items-center gap-2">
               <div class="w-9 h-9 rounded-xl bg-emerald-100 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 flex items-center justify-center">
@@ -257,11 +261,20 @@ async function goToPdfImport() {
               </div>
             </div>
 
+            <!-- Custom Plan Envelope Picker -->
+            <TransactionsPlanEnvelopePicker
+              v-model="selectedPlanId"
+              :month="currentMonthKey"
+              label="Прив'язати до пункту плану (конверт)"
+            />
+
             <p v-if="formError" class="text-xs text-rose-500 font-medium">{{ formError }}</p>
 
-            <button type="submit" class="btn-primary w-full py-3 text-base" :disabled="saving">
-              {{ saving ? 'Зберігаю...' : 'Зберегти витрату' }}
-            </button>
+            <div class="pt-2">
+              <button type="submit" class="btn-primary w-full py-3 text-base" :disabled="saving">
+                {{ saving ? 'Зберігаю...' : 'Зберегти витрату' }}
+              </button>
+            </div>
           </form>
         </div>
       </div>

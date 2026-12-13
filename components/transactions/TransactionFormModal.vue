@@ -39,12 +39,9 @@ const filteredCategories = computed(() =>
   store.categories.value.filter(c => c.type === form.type),
 )
 
-const monthPlannedEnvelopes = computed(() => {
-  const monthKey = String(form.date || '').slice(0, 7)
-  return store.plannedExpenses.value.filter(
-    p => p.month === monthKey && (!p.is_paid || p.id === form.planned_expense_id),
-  )
-})
+const selectedMonthKey = computed(() =>
+  String(form.date || toIsoDateOnly(new Date())).slice(0, 7),
+)
 
 const fromAccount = computed(() =>
   store.accounts.value.find(a => a.id === form.account_id) || null,
@@ -261,20 +258,20 @@ async function submit() {
   <Teleport to="body">
     <div
       v-if="open"
-      class="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50 p-0 sm:p-4"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm py-4"
       @click.self="$emit('close')"
     >
-      <div class="w-full sm:max-w-md bg-white dark:bg-zinc-900 rounded-t-3xl sm:rounded-3xl border border-slate-200 dark:border-zinc-800 p-5 pb-safe max-h-[90dvh] overflow-y-auto space-y-4">
-        <div class="flex items-center justify-between">
-          <h2 class="font-bold text-base">
+      <div class="w-full max-w-md mx-4 bg-white dark:bg-zinc-900 rounded-2xl border border-slate-200 dark:border-zinc-800 p-6 max-h-[90dvh] overflow-y-auto shadow-2xl space-y-4">
+        <div class="flex items-center justify-between gap-2">
+          <h2 class="font-bold text-base truncate">
             {{ isEditing ? 'Редагувати транзакцію' : form.type === 'transfer' ? 'Переказ між рахунками' : 'Нова транзакція' }}
           </h2>
-          <button type="button" class="p-2 rounded-xl text-slate-400 hover:bg-slate-100 dark:hover:bg-zinc-800" @click="$emit('close')">
+          <button type="button" class="p-2 rounded-xl text-slate-400 hover:bg-slate-100 dark:hover:bg-zinc-800 shrink-0" @click="$emit('close')">
             <X class="w-5 h-5" />
           </button>
         </div>
 
-        <form class="space-y-3.5" @submit.prevent="submit">
+        <form class="space-y-4" @submit.prevent="submit">
           <div class="grid grid-cols-3 p-1 rounded-xl bg-slate-100 dark:bg-zinc-800 text-xs font-medium">
             <button
               v-for="t in ([
@@ -428,15 +425,12 @@ async function submit() {
               </div>
             </div>
 
-            <div v-if="form.type === 'expense' && monthPlannedEnvelopes.length > 0">
-              <label class="block text-xs text-slate-500 mb-1">Прив'язати до пункту плану (конверт)</label>
-              <select v-model="form.planned_expense_id" class="input-base">
-                <option value="">Не прив'язувати вручну (або за тегом)</option>
-                <option v-for="plan in monthPlannedEnvelopes" :key="plan.id" :value="plan.id">
-                  {{ plan.title }} ({{ formatMoney(plan.amount, plan.currency, { decimals: 0 }) }})
-                </option>
-              </select>
-            </div>
+            <TransactionsPlanEnvelopePicker
+              v-if="form.type === 'expense'"
+              v-model="form.planned_expense_id"
+              :month="selectedMonthKey"
+              label="Прив'язати до пункту плану (конверт)"
+            />
 
             <div>
               <label class="block text-xs text-slate-500 mb-1">Опис</label>
@@ -446,9 +440,11 @@ async function submit() {
 
           <p v-if="err" class="text-xs text-rose-500">{{ err }}</p>
 
-          <button type="submit" class="btn-primary w-full py-2.5" :disabled="saving">
-            {{ saving ? 'Зберігаю...' : isEditing ? 'Зберегти зміни' : form.type === 'transfer' ? 'Виконати переказ' : 'Додати транзакцію' }}
-          </button>
+          <div class="pt-2">
+            <button type="submit" class="btn-primary w-full py-2.5" :disabled="saving">
+              {{ saving ? 'Зберігаю...' : isEditing ? 'Зберегти зміни' : form.type === 'transfer' ? 'Виконати переказ' : 'Додати транзакцію' }}
+            </button>
+          </div>
         </form>
       </div>
     </div>
