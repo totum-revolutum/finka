@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { Check, Loader2, ShieldCheck, SlidersHorizontal, Sparkles, X } from 'lucide-vue-next'
+import { AlertTriangle, Check, Loader2, ShieldCheck, SlidersHorizontal, Sparkles, X } from 'lucide-vue-next'
 import type { DebtPayoffPlan, DebtPayoffStrategy } from '~/types/finance'
+import { computeSafeToSpendMath, type NextPlannedIncomeRef } from '~/utils/financeWindow'
 import { formatMoney, getDaysRemainingInWeekInclusive, getMonthRange } from '~/utils/format'
 
 const props = defineProps<{
@@ -8,6 +9,10 @@ const props = defineProps<{
   monthSpentUah: number
   monthIncomeUah?: number
   totalLiquidUah: number
+  currentOwnCashUah?: number
+  obligationsUntilIncomeUah?: number
+  daysUntilIncome?: number
+  nextIncome?: NextPlannedIncomeRef | null
   monthlyCreditInterestUah?: number
   monthlyInstallmentsUah?: number
   monthlyBillsUah?: number
@@ -86,11 +91,30 @@ const activePeriodLimit = computed(() =>
   mode.value === 'week' ? weeklyLifeBudget.value : monthlyLifeBudget.value,
 )
 
-const remainingBudget = computed(() => activePeriodLimit.value - effectiveSpent.value)
+const effectiveOwnCashUah = computed(() =>
+  props.currentOwnCashUah !== undefined ? props.currentOwnCashUah : props.totalLiquidUah,
+)
 
-const safePerDay = computed(() => {
-  if (remainingBudget.value <= 0) return 0
-  return remainingBudget.value / Math.max(1, daysLeft.value)
+const safeMath = computed(() =>
+  computeSafeToSpendMath({
+    mode: mode.value,
+    budgetLimitUah: activePeriodLimit.value,
+    spentInPeriodUah: effectiveSpent.value,
+    currentOwnCash: effectiveOwnCashUah.value,
+    obligationsUntilIncome: props.obligationsUntilIncomeUah ?? 0,
+    daysLeftInPeriod: daysLeft.value,
+    daysUntilIncome: props.daysUntilIncome ?? daysLeft.value,
+    nextIncome: props.nextIncome ?? null,
+  }),
+)
+
+const cashBreakdownTooltip = computed(() => {
+  const own = formatMoney(effectiveOwnCashUah.value, 'UAH', { decimals: 0 })
+  const obl = Math.max(0, Math.round(props.obligationsUntilIncomeUah ?? 0))
+  if (obl > 0) {
+    return `На дебетових картках і в готівці: ${own} − обов'язкові до доходу: ${formatMoney(obl, 'UAH', { decimals: 0 })} = ${formatMoney(safeMath.value.realAvailableCash, 'UAH', { decimals: 0 })}`
+  }
+  return `Власні кошти на дебетових картках і в готівці: ${own}`
 })
 
 const progressPct = computed(() => {
@@ -137,13 +161,27 @@ async function saveLimits() {
   <div class="card-surface p-5 space-y-4">
     <div class="flex items-start justify-between gap-2">
       <div class="flex items-center gap-2.5">
-        <div class="w-9 h-9 rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
+        <div
+          class="w-9 h-9 rounded-xl flex items-center justify-center shrink-0"
+          :class="
+            safeMath.actualDailySafeToSpend <= 0
+              ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400'
+              : safeMath.isCashConstrained
+                ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                : 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+          "
+        >
           <ShieldCheck class="w-5 h-5" />
         </div>
         <div>
           <h3 class="font-semibold text-sm">Safe-to-Spend (на життя)</h3>
           <p class="text-xs text-slate-500 dark:text-zinc-400">
-            На їжу й себе · ще {{ daysLeft }} дн. ({{ mode === 'week' ? 'тиждень' : 'місяць' }})
+            <template v-if="safeMath.isCashConstrained && safeMath.nextIncome">
+              На їжу й себе · ще {{ safeMath.effectiveDays }} дн. до «{{ safeMath.nextIncome.title }}»
+            </template>
+            <template v-else>
+              На їжу й себе · ще {{ daysLeft }} дн. ({{ mode === 'week' ? 'тиждень' : 'місяць' }})
+            </template>
           </p>
         </div>
       </div>
@@ -178,44 +216,69 @@ async function saveLimits() {
       </div>
     </div>
 
-    <div class="flex items-baseline justify-between gap-2">
-      <div>
+    <div class="space-y-2">
+      <div class="flex items-baseline justify-between gap-2">
         <div
           class="text-2xl sm:text-3xl font-bold tracking-tight tabular-nums"
-          :class="safePerDay > 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-500'"
+          :class="
+            safeMath.actualDailySafeToSpend <= 0
+              ? 'text-rose-500'
+              : safeMath.isCashConstrained
+                ? 'text-amber-600 dark:text-amber-400'
+                : 'text-emerald-600 dark:text-emerald-400'
+          "
         >
-          {{ formatMoney(safePerDay, 'UAH', { decimals: 0 }) }}
+          {{ formatMoney(safeMath.actualDailySafeToSpend, 'UAH', { decimals: 0 }) }}
           <span class="text-xs font-normal text-slate-500 dark:text-zinc-400">/ день</span>
         </div>
-        <div class="text-xs text-slate-500 dark:text-zinc-400 mt-0.5 tabular-nums">
-          Залишок:
-          <strong :class="remainingBudget >= 0 ? 'text-slate-800 dark:text-zinc-200' : 'text-rose-500'">
-            {{ formatMoney(remainingBudget, 'UAH', { decimals: 0 }) }}
-          </strong>
-          із {{ formatMoney(activePeriodLimit, 'UAH', { decimals: 0 }) }}
-        </div>
+
+        <span
+          class="px-2.5 py-1 rounded-full text-xs font-semibold shrink-0"
+          :class="
+            progressPct >= 95
+              ? 'bg-rose-100 text-rose-700 dark:bg-rose-950/50 dark:text-rose-300'
+              : progressPct >= 75
+                ? 'bg-amber-100 text-amber-700 dark:bg-amber-950/50 dark:text-amber-300'
+                : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300'
+          "
+        >
+          {{ progressPct }}%
+        </span>
       </div>
 
-      <span
-        class="px-2.5 py-1 rounded-full text-xs font-semibold shrink-0"
-        :class="
-          progressPct >= 95
-            ? 'bg-rose-100 text-rose-700 dark:bg-rose-950/50 dark:text-rose-300'
-            : progressPct >= 75
-              ? 'bg-amber-100 text-amber-700 dark:bg-amber-950/50 dark:text-amber-300'
-              : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300'
-        "
+      <div
+        v-if="safeMath.isCashConstrained && safeMath.constraintLabel"
+        class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-[11px] font-medium bg-amber-50 text-amber-800 border border-amber-200/80 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800/60"
+        :title="cashBreakdownTooltip"
       >
-        {{ progressPct }}%
-      </span>
+        <AlertTriangle class="w-3.5 h-3.5 shrink-0" />
+        <span>{{ safeMath.constraintLabel }}</span>
+      </div>
     </div>
 
-    <div class="h-2 rounded-full bg-slate-100 dark:bg-zinc-800 overflow-hidden">
-      <div
-        class="h-full rounded-full transition-all duration-300"
-        :class="progressPct >= 95 ? 'bg-rose-500' : progressPct >= 75 ? 'bg-amber-500' : 'bg-emerald-500'"
-        :style="{ width: `${progressPct}%` }"
-      />
+    <div class="space-y-1.5">
+      <div class="h-2 rounded-full bg-slate-100 dark:bg-zinc-800 overflow-hidden">
+        <div
+          class="h-full rounded-full transition-all duration-300"
+          :class="progressPct >= 95 ? 'bg-rose-500' : progressPct >= 75 ? 'bg-amber-500' : 'bg-emerald-500'"
+          :style="{ width: `${progressPct}%` }"
+        />
+      </div>
+
+      <div v-if="safeMath.isCashConstrained" class="text-xs text-slate-500 dark:text-zinc-400 tabular-nums" :title="cashBreakdownTooltip">
+        Реально є:
+        <strong :class="safeMath.actualSafeToSpend > 0 ? 'text-amber-700 dark:text-amber-300' : 'text-rose-500'">
+          {{ formatMoney(safeMath.actualSafeToSpend, 'UAH', { decimals: 0 }) }}
+        </strong>
+        (плановий ліміт {{ mode === 'week' ? 'тижня' : 'місяця' }}: {{ formatMoney(activePeriodLimit, 'UAH', { decimals: 0 }) }})
+      </div>
+      <div v-else class="text-xs text-slate-500 dark:text-zinc-400 tabular-nums">
+        Залишок:
+        <strong :class="safeMath.theoreticalRemaining >= 0 ? 'text-slate-800 dark:text-zinc-200' : 'text-rose-500'">
+          {{ formatMoney(safeMath.theoreticalRemaining, 'UAH', { decimals: 0 }) }}
+        </strong>
+        із {{ formatMoney(activePeriodLimit, 'UAH', { decimals: 0 }) }}
+      </div>
     </div>
 
     <p v-if="aiNotice" class="text-[11px] text-emerald-600 dark:text-emerald-400 font-medium">

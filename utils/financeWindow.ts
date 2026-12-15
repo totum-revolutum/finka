@@ -6,10 +6,16 @@ export interface WindowObligationItem {
   source: string
 }
 
+export interface NextPlannedIncomeRef {
+  title: string
+  amountUah: number
+  expectedDate: string
+}
+
 export interface IncomeWindowInput {
   currentOwnCash: number
   monthlyLivingBudget: number
-  nextIncome: { title: string; amountUah: number; expectedDate: string } | null
+  nextIncome: NextPlannedIncomeRef | null
   upcomingGuaranteedIncomeUah: number
   unpaidDeadlines: WindowObligationItem[]
   mandatoryRemainingThisMonthUah: number
@@ -29,6 +35,52 @@ export interface IncomeWindowResult {
   rawFreeCashUntilIncome: number
   freeCashUntilIncome: number
   projectedFreeCashEndOfMonth: number
+}
+
+export interface SafeToSpendInput {
+  mode: 'week' | 'month'
+  budgetLimitUah: number
+  spentInPeriodUah: number
+  currentOwnCash: number
+  obligationsUntilIncome: number
+  daysLeftInPeriod: number
+  daysUntilIncome: number
+  nextIncome: NextPlannedIncomeRef | null
+}
+
+export interface SafeToSpendResult {
+  budgetLimitUah: number
+  spentInPeriodUah: number
+  theoreticalRemaining: number
+  realAvailableCash: number
+  actualSafeToSpend: number
+  isCashConstrained: boolean
+  effectiveDays: number
+  actualDailySafeToSpend: number
+  theoreticalDailySafeToSpend: number
+  constraintLabel: string | null
+  nextIncome: NextPlannedIncomeRef | null
+}
+
+const UK_MONTHS_SHORT = [
+  'січ.',
+  'лют.',
+  'бер.',
+  'квіт.',
+  'трав.',
+  'черв.',
+  'лип.',
+  'серп.',
+  'вер.',
+  'жовт.',
+  'лист.',
+  'груд.',
+]
+
+export function formatIsoDateShortUk(iso: string): string {
+  const [, m, d] = String(iso || '').slice(0, 10).split('-').map(Number)
+  if (!m || !d) return iso
+  return `${d} ${UK_MONTHS_SHORT[m - 1] || ''}`.trim()
 }
 
 function diffDaysUtc(fromIso: string, toIso: string): number {
@@ -103,5 +155,62 @@ export function computeIncomeWindowMath(input: IncomeWindowInput): IncomeWindowR
     rawFreeCashUntilIncome,
     freeCashUntilIncome,
     projectedFreeCashEndOfMonth,
+  }
+}
+
+/**
+ * Pure Safe-to-Spend calculation with hard real-cash cap & smart divisor until next income.
+ * Shared identically between server/utils/financeCalculator.ts and SafeToSpendCard.vue.
+ *
+ * Rules:
+ * - theoreticalRemaining = budgetLimitUah - spentInPeriodUah
+ * - realAvailableCash = Math.max(0, currentOwnCash - obligationsUntilIncome)
+ * - actualSafeToSpend = Math.max(0, Math.min(theoreticalRemaining, realAvailableCash))
+ * - When realAvailableCash < theoreticalRemaining (cash-constrained) and nextIncome exists,
+ *   divide actualSafeToSpend by daysUntilIncome (clamped >= 1) instead of full period days.
+ */
+export function computeSafeToSpendMath(input: SafeToSpendInput): SafeToSpendResult {
+  const budgetLimitUah = Math.max(0, Math.round(Number(input.budgetLimitUah) || 0))
+  const spentInPeriodUah = Math.max(0, Math.round(Number(input.spentInPeriodUah) || 0))
+  const currentOwnCash = Math.max(0, Math.round(Number(input.currentOwnCash) || 0))
+  const obligationsUntilIncome = Math.max(0, Math.round(Number(input.obligationsUntilIncome) || 0))
+  const daysLeftInPeriod = Math.max(1, Math.round(Number(input.daysLeftInPeriod) || 1))
+  const daysUntilIncome = Math.max(1, Math.round(Number(input.daysUntilIncome) || 1))
+
+  const theoreticalRemaining = budgetLimitUah - spentInPeriodUah
+  const realAvailableCash = Math.max(0, currentOwnCash - obligationsUntilIncome)
+  const actualSafeToSpend = Math.max(0, Math.min(theoreticalRemaining, realAvailableCash))
+  const isCashConstrained = theoreticalRemaining > 0 && realAvailableCash < theoreticalRemaining
+
+  const effectiveDays = isCashConstrained && input.nextIncome
+    ? daysUntilIncome
+    : daysLeftInPeriod
+
+  const actualDailySafeToSpend = actualSafeToSpend > 0
+    ? Math.round(actualSafeToSpend / effectiveDays)
+    : 0
+
+  const theoreticalDailySafeToSpend = theoreticalRemaining > 0
+    ? Math.round(theoreticalRemaining / daysLeftInPeriod)
+    : 0
+
+  const constraintLabel = isCashConstrained
+    ? input.nextIncome
+      ? `Обмежено залишком на картках до «${input.nextIncome.title}» (${formatIsoDateShortUk(input.nextIncome.expectedDate)})`
+      : 'Обмежено залишком на картках'
+    : null
+
+  return {
+    budgetLimitUah,
+    spentInPeriodUah,
+    theoreticalRemaining,
+    realAvailableCash,
+    actualSafeToSpend,
+    isCashConstrained,
+    effectiveDays,
+    actualDailySafeToSpend,
+    theoreticalDailySafeToSpend,
+    constraintLabel,
+    nextIncome: input.nextIncome,
   }
 }

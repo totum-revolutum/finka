@@ -12,13 +12,17 @@ import {
   Trash2,
 } from 'lucide-vue-next'
 import type { Account } from '~/types/finance'
+import { computeDebtObligations } from '~/utils/debtObligations'
+import { computeIncomeWindowMath } from '~/utils/financeWindow'
 import { formatDateUk, formatMoney, getMonthRange, getWeekRange } from '~/utils/format'
+import { computePlannedEnvelopesMap } from '~/utils/plannedEnvelopes'
 
 const store = useFinanceStore()
 const { rates, toUah, txToUah, fromUah } = useRates()
 const { seeding, lastBanner, seedThreeWeeksDemo, clearDemoData } = useDemoData()
 const { openQuickCash } = useQuickModal()
 const { openCreateAccount, openEditAccount } = useAccountModal()
+const { getPaidSet } = useMonthlyPaidKeys()
 
 const selectedAccountId = ref<string>('all')
 
@@ -109,6 +113,100 @@ const monthlyBillsUah = computed(() =>
 )
 
 const totalDebtUah = computed(() => totalCreditUsedUah.value + totalInstallmentsRemainingUah.value)
+
+// Global real own cash & income window for Safe-to-Spend (identical to Debts / Plan / server financeCalculator)
+const nowDate = new Date()
+const currentMonthKey = `${nowDate.getFullYear()}-${String(nowDate.getMonth() + 1).padStart(2, '0')}`
+const todayIso = `${currentMonthKey}-${String(nowDate.getDate()).padStart(2, '0')}`
+
+const globalOwnCashUah = computed(() =>
+  Math.round(
+    store.accounts.value.reduce((sum, acc) => sum + toUah(Math.max(0, Number(acc.balance) || 0), acc.currency), 0),
+  ),
+)
+
+const currentMonthPlannedExpenses = computed(() =>
+  store.plannedExpenses.value.filter(p => p.month === currentMonthKey),
+)
+
+const plannedRemainingUahById = computed(() => {
+  const envMap = computePlannedEnvelopesMap({
+    plannedExpenses: currentMonthPlannedExpenses.value,
+    transactions: store.transactions.value,
+    categories: store.categories.value,
+    toUah,
+    getTxUah: txToUah,
+  })
+  const map = new Map<string, number>()
+  for (const [id, env] of envMap.entries()) {
+    map.set(id, env.remainingUah)
+  }
+  return map
+})
+
+const monthObligations = computed(() =>
+  computeDebtObligations({
+    accounts: store.accounts.value,
+    installments: store.installments.value,
+    recurringBills: store.recurringBills.value,
+    plannedExpenses: store.plannedExpenses.value,
+    toUah,
+    paidKeys: getPaidSet(currentMonthKey),
+    refDate: nowDate,
+    plannedRemainingUahById: plannedRemainingUahById.value,
+  }),
+)
+
+const upcomingGuaranteedIncomes = computed(() =>
+  store.plannedIncomes.value
+    .filter(i => !i.is_received && i.certainty === 'guaranteed' && i.expected_date.startsWith(currentMonthKey))
+    .slice()
+    .sort((a, b) => a.expected_date.localeCompare(b.expected_date)),
+)
+
+const nextGuaranteedIncome = computed(() => {
+  const found = upcomingGuaranteedIncomes.value.find(i => i.expected_date.slice(0, 10) >= todayIso) || null
+  if (!found) return null
+  return {
+    title: found.title,
+    amountUah: Math.round(toUah(found.amount, found.currency)),
+    expectedDate: found.expected_date.slice(0, 10),
+  }
+})
+
+const incomeWindow = computed(() => {
+  const baseLife = Math.round(Number(store.settings.value.monthly_budget_uah || 15000))
+  const customHoliday = Math.max(0, Number(store.settings.value.holiday_reserve_uah || 0))
+  const isDecember = nowDate.getMonth() === 11
+  const holidayReserve = customHoliday > 0 ? Math.round(customHoliday) : (isDecember ? Math.round(baseLife * 0.25) : 0)
+
+  const unpaidNonCritical = Math.round(
+    currentMonthPlannedExpenses.value
+      .filter(p => !p.is_paid && (p.priority === 'very_important' || p.priority === 'important'))
+      .reduce((s, p) => s + (plannedRemainingUahById.value.get(p.id) ?? toUah(p.amount, p.currency)), 0),
+  )
+
+  return computeIncomeWindowMath({
+    currentOwnCash: globalOwnCashUah.value,
+    monthlyLivingBudget: baseLife + holidayReserve,
+    nextIncome: nextGuaranteedIncome.value,
+    upcomingGuaranteedIncomeUah: Math.round(
+      upcomingGuaranteedIncomes.value.reduce((s, i) => s + toUah(i.amount, i.currency), 0),
+    ),
+    unpaidDeadlines: monthObligations.value.deadlines
+      .filter(d => !d.isPaid)
+      .map(d => ({
+        title: d.title,
+        dueDateIso: d.dueDateIso,
+        dueDateLabel: d.dueDateLabel,
+        amountUah: d.amountUah,
+        source: d.source,
+      })),
+    mandatoryRemainingThisMonthUah: monthObligations.value.mandatoryRemainingThisMonthUah,
+    unpaidNonCriticalRequiredUah: unpaidNonCritical,
+    refDate: nowDate,
+  })
+})
 
 const ratesSourceLabel = computed(() =>
   rates.value.source === 'monobank' ? 'Monobank' : rates.value.source === 'nbu' ? 'НБУ' : 'Резерв',
@@ -355,6 +453,10 @@ async function onSeedDemo() {
           :month-spent-uah="monthExpensesUah"
           :month-income-uah="monthIncomeUah"
           :total-liquid-uah="totalBalanceUah"
+          :current-own-cash-uah="globalOwnCashUah"
+          :obligations-until-income-uah="incomeWindow.obligationsUntilIncome"
+          :days-until-income="incomeWindow.daysUntilIncome"
+          :next-income="nextGuaranteedIncome"
           :monthly-credit-interest-uah="monthlyCreditInterestUah"
           :monthly-installments-uah="monthlyInstallmentsUah"
           :monthly-bills-uah="monthlyBillsUah"

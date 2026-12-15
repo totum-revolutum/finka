@@ -275,7 +275,9 @@ export default defineEventHandler(async (event) => {
 - Днів до найближчого доходу: ${snap.daysUntilIncome} дн. (із ${snap.daysInCurrentMonth} дн. у місяці)
 - Пропорційний резерв на життя до доходу (~${fmtSpace(snap.dailyLivingNorm)} ₴/день): ${fmtSpace(snap.livingReserveUntilIncome)} ₴
 - Обов'язкові платежі до дати доходу: ${fmtSpace(snap.obligationsUntilIncome)} ₴
-- freeCashUntilIncome (вільні власні гроші до найближчого доходу): ${fmtSpace(snap.freeCashUntilIncome)} ₴
+- Реально доступні кошти на життя до доходу (realAvailableCash = власні гроші − обов'язкові до доходу): ${fmtSpace(snap.realAvailableCash)} ₴
+- Safe-to-Spend (на життя зараз): ${fmtSpace(snap.actualSafeToSpendWeek)} ₴ (~${fmtSpace(snap.actualDailySafeToSpendWeek)} ₴/день${snap.safeToSpendWeek.constraintLabel ? `; ${snap.safeToSpendWeek.constraintLabel}; плановий ліміт тижня: ${fmtSpace(snap.weeklyLivingBudget)} ₴` : ''})
+- freeCashUntilIncome (вільні власні гроші поверх базового життя до найближчого доходу): ${fmtSpace(snap.freeCashUntilIncome)} ₴
 - Прогноз вільних грошей на кінець місяця (після всіх гарантованих доходів +${fmtSpace(snap.upcomingGuaranteedIncomeUah)} ₴, бюджету на життя ${fmtSpace(snap.monthlyLivingBudget)} ₴/міс та всіх платежів ${fmtSpace(snap.mandatoryRemainingThisMonthUah)} ₴): ${fmtSpace(snap.projectedFreeCashEndOfMonth)} ₴
 ${envelopeSummaryLines ? `\nАКТИВНІ КОНВЕРТИ ПЛАНУ (у вільний залишок закладено лише невитрачений залишок):\n${envelopeSummaryLines}\n` : ''}
 ЖОРСТКІ ПРАВИЛА ВІДПОВІДІ В ЧАТІ:

@@ -3,7 +3,8 @@ import { getLiveExchangeRates } from '~/server/utils/rates'
 import { getTxAmountUah, toUAH } from '~/utils/currency'
 import { computeCreditCardMinPayment, computeDebtObligations, type MonthlyDebtDeadline } from '~/utils/debtObligations'
 import { buildDebtItems, compareDebtStrategies } from '~/utils/debtSimulator'
-import { computeIncomeWindowMath, type WindowObligationItem } from '~/utils/financeWindow'
+import { computeIncomeWindowMath, computeSafeToSpendMath, type SafeToSpendResult, type WindowObligationItem } from '~/utils/financeWindow'
+import { getDaysRemainingInWeekInclusive, getMonthRange, getWeekRange } from '~/utils/format'
 import { sanitizeShortLabel } from '~/utils/piiMasker'
 import { computePlannedEnvelopesMap } from '~/utils/plannedEnvelopes'
 
@@ -46,6 +47,18 @@ export interface StrictFinancialSnapshot {
   reserveBeforeNextIncomeUah: number
   freeCashUntilIncome: number
   projectedFreeCashEndOfMonth: number
+
+  // Real cash-capped Safe-to-Spend metrics (Single Source of Truth)
+  realAvailableCash: number
+  weeklyLivingBudget: number
+  weekSpentUah: number
+  monthSpentUah: number
+  theoreticalRemainingWeek: number
+  actualSafeToSpendWeek: number
+  actualDailySafeToSpendWeek: number
+  isSafeToSpendCashConstrained: boolean
+  safeToSpendWeek: SafeToSpendResult
+  safeToSpendMonth: SafeToSpendResult
 
   // Unified aliases kept for full compatibility across all endpoints
   currentFreeCashUah: number
@@ -190,11 +203,19 @@ export async function calculateFinanceSnapshot(
 
   const currentOwnCash = ownCashAccounts.reduce((sum, a) => sum + a.balanceUah, 0)
 
-  // 2. Analyze last 30-60 days of expenses & income
+  // 2. Analyze last 30-60 days of expenses & income (plus current week / month totals for Safe-to-Spend)
+  const weekRange = getWeekRange(now)
+  const monthRange = getMonthRange(now)
+  const weekStartMs = weekRange.startDate.getTime()
+  const weekEndMs = weekRange.endDate.getTime()
+  const monthStartMs = new Date(`${monthRange.start}T00:00:00`).getTime()
+
   let essential60d = 0
   let essential30d = 0
   let actualIncome30d = 0
   let actualExpense30d = 0
+  let weekSpentUah = 0
+  let monthSpentUah = 0
   let oldestTxMs = Date.now()
   const catSpend30Map = new Map<string, number>()
 
@@ -217,6 +238,12 @@ export async function calculateFinanceSnapshot(
         actualExpense30d += val
         catSpend30Map.set(catName, (catSpend30Map.get(catName) || 0) + val)
       }
+      if (ms >= weekStartMs && ms <= weekEndMs) {
+        weekSpentUah += val
+      }
+      if (ms >= monthStartMs) {
+        monthSpentUah += val
+      }
     }
   }
 
@@ -230,9 +257,13 @@ export async function calculateFinanceSnapshot(
   )
 
   const configuredMonthlyBudget = Math.round(Number(settings?.monthly_budget_uah || 0))
+  const configuredWeeklyBudget = Math.round(Number(settings?.weekly_budget_uah || 0))
   let livingExpensesUah = configuredMonthlyBudget > 0
     ? configuredMonthlyBudget
     : Math.max(avgMonthlyEssentialFromHistory, 15000)
+  const weeklyLivingBudget = configuredWeeklyBudget > 0
+    ? configuredWeeklyBudget
+    : Math.round(livingExpensesUah / 4.33)
 
   const customHolidayReserve = Math.max(0, Number(settings?.holiday_reserve_uah || 0))
   const isDecember = now.getMonth() === 11
@@ -380,6 +411,38 @@ export async function calculateFinanceSnapshot(
 
   const maxAllowedDebtPaymentUah = mandatoryRemainingThisMonthUah + windowMath.projectedFreeCashEndOfMonth
 
+  // 5b. Cash-capped Safe-to-Spend (weekly & monthly)
+  const todayDay = now.getDate()
+  const paidMandatoryEstimateMonth = bills
+    .filter(b => Number(b.due_day) <= todayDay)
+    .reduce((s, b) => s + toUah(Number(b.amount || 0), b.currency), 0)
+    + installments
+      .filter(i => Number(i.payment_day) <= todayDay)
+      .reduce((s, i) => s + toUah(Number(i.monthly_payment || 0), i.currency), 0)
+  const effectiveMonthSpentUah = Math.max(0, Math.round(monthSpentUah - paidMandatoryEstimateMonth))
+
+  const safeToSpendWeek = computeSafeToSpendMath({
+    mode: 'week',
+    budgetLimitUah: weeklyLivingBudget,
+    spentInPeriodUah: Math.round(weekSpentUah),
+    currentOwnCash,
+    obligationsUntilIncome: windowMath.obligationsUntilIncome,
+    daysLeftInPeriod: getDaysRemainingInWeekInclusive(now),
+    daysUntilIncome: windowMath.daysUntilIncome,
+    nextIncome,
+  })
+
+  const safeToSpendMonth = computeSafeToSpendMath({
+    mode: 'month',
+    budgetLimitUah: livingExpensesUah,
+    spentInPeriodUah: effectiveMonthSpentUah,
+    currentOwnCash,
+    obligationsUntilIncome: windowMath.obligationsUntilIncome,
+    daysLeftInPeriod: monthRange.daysRemainingInclusive,
+    daysUntilIncome: windowMath.daysUntilIncome,
+    nextIncome,
+  })
+
   // 6. Credit cards & installments metadata
   const creditCardConditions: CreditCardCondition[] = accounts
     .filter(a => Number(a.credit_used || 0) > 0 || Number(a.balance || 0) < 0)
@@ -469,6 +532,17 @@ export async function calculateFinanceSnapshot(
     reserveBeforeNextIncomeUah: windowMath.reserveUntilIncome,
     freeCashUntilIncome: windowMath.freeCashUntilIncome,
     projectedFreeCashEndOfMonth: windowMath.projectedFreeCashEndOfMonth,
+
+    realAvailableCash: safeToSpendWeek.realAvailableCash,
+    weeklyLivingBudget,
+    weekSpentUah: Math.round(weekSpentUah),
+    monthSpentUah: Math.round(monthSpentUah),
+    theoreticalRemainingWeek: safeToSpendWeek.theoreticalRemaining,
+    actualSafeToSpendWeek: safeToSpendWeek.actualSafeToSpend,
+    actualDailySafeToSpendWeek: safeToSpendWeek.actualDailySafeToSpend,
+    isSafeToSpendCashConstrained: safeToSpendWeek.isCashConstrained,
+    safeToSpendWeek,
+    safeToSpendMonth,
 
     currentFreeCashUah: windowMath.freeCashUntilIncome,
     projectedFreeCashUah: windowMath.projectedFreeCashEndOfMonth,
