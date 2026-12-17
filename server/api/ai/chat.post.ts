@@ -275,8 +275,8 @@ export default defineEventHandler(async (event) => {
 - Днів до найближчого доходу: ${snap.daysUntilIncome} дн. (із ${snap.daysInCurrentMonth} дн. у місяці)
 - Пропорційний резерв на життя до доходу (~${fmtSpace(snap.dailyLivingNorm)} ₴/день): ${fmtSpace(snap.livingReserveUntilIncome)} ₴
 - Обов'язкові платежі до дати доходу: ${fmtSpace(snap.obligationsUntilIncome)} ₴
-- Реально доступні кошти на життя до доходу (realAvailableCash = власні гроші − обов'язкові до доходу): ${fmtSpace(snap.realAvailableCash)} ₴
-- Safe-to-Spend (на життя зараз): ${fmtSpace(snap.actualSafeToSpendWeek)} ₴ (~${fmtSpace(snap.actualDailySafeToSpendWeek)} ₴/день${snap.safeToSpendWeek.constraintLabel ? `; ${snap.safeToSpendWeek.constraintLabel}; плановий ліміт тижня: ${fmtSpace(snap.weeklyLivingBudget)} ₴` : ''})
+- Реально доступні кошти на картках до доходу (realAvailableCash = власні гроші − обов'язкові до доходу): ${fmtSpace(snap.realAvailableCash)} ₴
+- Щоденний Safe-to-Spend (${snap.dailyCategories.join(', ') || 'щоденні категорії'}, без плану й разових): залишок ${fmtSpace(snap.actualSafeToSpendWeek)} ₴ із ${fmtSpace(snap.dailyWeeklyLimitUah)} ₴/тижд. (~${fmtSpace(snap.actualDailySafeToSpendWeek)} ₴/день; витрачено за тиждень ${fmtSpace(snap.weekDailySpentUah)} ₴, сьогодні ${fmtSpace(snap.todayDailySpentUah)} ₴${snap.safeToSpendWeek.constraintLabel ? `; ${snap.safeToSpendWeek.constraintLabel}` : ''})
 - freeCashUntilIncome (вільні власні гроші поверх базового життя до найближчого доходу): ${fmtSpace(snap.freeCashUntilIncome)} ₴
 - Прогноз вільних грошей на кінець місяця (після всіх гарантованих доходів +${fmtSpace(snap.upcomingGuaranteedIncomeUah)} ₴, бюджету на життя ${fmtSpace(snap.monthlyLivingBudget)} ₴/міс та всіх платежів ${fmtSpace(snap.mandatoryRemainingThisMonthUah)} ₴): ${fmtSpace(snap.projectedFreeCashEndOfMonth)} ₴
 ${envelopeSummaryLines ? `\nАКТИВНІ КОНВЕРТИ ПЛАНУ (у вільний залишок закладено лише невитрачений залишок):\n${envelopeSummaryLines}\n` : ''}

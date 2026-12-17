@@ -37,6 +37,9 @@ CREATE TABLE IF NOT EXISTS public.user_settings (
   holiday_reserve_uah         NUMERIC(14, 2) NOT NULL DEFAULT 0.00 CHECK (holiday_reserve_uah >= 0),
   debt_payoff_strategy        TEXT NOT NULL DEFAULT 'balanced' CHECK (debt_payoff_strategy IN ('minimum', 'balanced', 'aggressive')),
   extra_debt_payment_uah      NUMERIC(14, 2) NOT NULL DEFAULT 0.00 CHECK (extra_debt_payment_uah >= 0),
+  daily_categories            TEXT[] DEFAULT NULL,
+  daily_weekly_limit          NUMERIC(14, 2) DEFAULT NULL CHECK (daily_weekly_limit IS NULL OR daily_weekly_limit >= 0),
+  exclude_planned_from_daily  BOOLEAN NOT NULL DEFAULT TRUE,
   theme                       TEXT NOT NULL DEFAULT 'system' CHECK (theme IN ('light', 'dark', 'system')),
   created_at                  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at                  TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -121,6 +124,7 @@ CREATE TABLE IF NOT EXISTS public.transactions (
   transfer_pair_id UUID REFERENCES public.transactions(id) ON DELETE SET NULL,
   source           TEXT NOT NULL DEFAULT 'manual' CHECK (source IN ('manual', 'pdf_import', 'demo')),
   is_demo          BOOLEAN NOT NULL DEFAULT FALSE,
+  exclude_from_daily BOOLEAN NOT NULL DEFAULT FALSE,
   metadata         JSONB NOT NULL DEFAULT '{}'::jsonb,
   created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()

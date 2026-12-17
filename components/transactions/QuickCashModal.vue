@@ -13,6 +13,7 @@ const description = ref<string>('')
 const selectedCategoryId = ref<string | null>(null)
 const selectedAccountId = ref<string | null>(null)
 const selectedPlanId = ref<string>('')
+const excludeFromDaily = ref(false)
 const currency = ref<CurrencyCode>('UAH')
 const currentMonthKey = computed(() => new Date().toISOString().slice(0, 7))
 const currencyTouched = ref(false)
@@ -49,6 +50,7 @@ watch(isCashModalOpen, (open) => {
   amount.value = ''
   description.value = ''
   selectedPlanId.value = ''
+  excludeFromDaily.value = false
   currencyTouched.value = false
 
   // Default to Cash account for 1-click cash expense
@@ -97,6 +99,7 @@ async function handleSubmit() {
       description: description.value.trim() || catName,
       occurred_at: new Date().toISOString(),
       planned_expense_id: selectedPlanId.value || null,
+      exclude_from_daily: excludeFromDaily.value,
       source: 'manual',
     })
     closeQuickCash()
@@ -267,6 +270,17 @@ async function goToPdfImport() {
               :month="currentMonthKey"
               label="Прив'язати до пункту плану (конверт)"
             />
+
+            <label class="flex items-start gap-2.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/60 cursor-pointer select-none">
+              <input
+                v-model="excludeFromDaily"
+                type="checkbox"
+                class="mt-0.5 rounded border-slate-300 dark:border-zinc-700 text-emerald-600 focus:ring-emerald-500"
+              >
+              <span class="text-xs text-slate-600 dark:text-zinc-300 leading-snug">
+                Не враховувати в денному ліміті <span class="text-slate-400 dark:text-zinc-500">(разова/окрема покупка)</span>
+              </span>
+            </label>
 
             <p v-if="formError" class="text-xs text-rose-500 font-medium">{{ formError }}</p>
 

@@ -1,6 +1,12 @@
 import type { Account, Installment, PlannedExpense, PlannedIncome, PlannedPriority, RecurringBill, WishlistItem } from '~/types/finance'
 import { getLiveExchangeRates } from '~/server/utils/rates'
 import { getTxAmountUah, toUAH } from '~/utils/currency'
+import {
+  computeDailyBudgetPeriodLimit,
+  computeDailySpentStats,
+  resolveDailyWeeklyLimitUah,
+  resolveExcludePlannedFromDaily,
+} from '~/utils/dailyBudget'
 import { computeCreditCardMinPayment, computeDebtObligations, type MonthlyDebtDeadline } from '~/utils/debtObligations'
 import { buildDebtItems, compareDebtStrategies } from '~/utils/debtSimulator'
 import { computeIncomeWindowMath, computeSafeToSpendMath, type SafeToSpendResult, type WindowObligationItem } from '~/utils/financeWindow'
@@ -48,11 +54,18 @@ export interface StrictFinancialSnapshot {
   freeCashUntilIncome: number
   projectedFreeCashEndOfMonth: number
 
-  // Real cash-capped Safe-to-Spend metrics (Single Source of Truth)
+  // Real cash-capped Daily Safe-to-Spend metrics (Single Source of Truth)
   realAvailableCash: number
+  dailyWeeklyLimitUah: number
+  dailyCategories: string[]
+  excludePlannedFromDaily: boolean
   weeklyLivingBudget: number
   weekSpentUah: number
   monthSpentUah: number
+  todayDailySpentUah: number
+  weekDailySpentUah: number
+  monthDailySpentUah: number
+  last30dDailySpentUah: number
   theoreticalRemainingWeek: number
   actualSafeToSpendWeek: number
   actualDailySafeToSpendWeek: number
@@ -165,6 +178,8 @@ export async function calculateFinanceSnapshot(
   const cutoff30Ms = Date.now() - 30 * 24 * 60 * 60 * 1000
   const now = new Date()
   const currentMonthKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`
+  const prevMonthDate = new Date(now.getFullYear(), now.getMonth() - 1, 1)
+  const prevMonthKey = `${prevMonthDate.getFullYear()}-${String(prevMonthDate.getMonth() + 1).padStart(2, '0')}`
   const todayIso = `${currentMonthKey}-${String(now.getDate()).padStart(2, '0')}`
   const lastDayNum = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate()
   const monthStartIso = `${currentMonthKey}-01`
@@ -175,9 +190,9 @@ export async function calculateFinanceSnapshot(
     client.from('installments').select('*').eq('user_id', userId).eq('is_active', true),
     client.from('recurring_bills').select('*').eq('user_id', userId).eq('is_active', true),
     client.from('transactions').select('*').eq('user_id', userId).gte('occurred_at', cutoff60),
-    client.from('categories').select('id, name').eq('user_id', userId),
+    client.from('categories').select('id, name, type').eq('user_id', userId),
     client.from('user_settings').select('*').eq('user_id', userId).maybeSingle(),
-    client.from('planned_expenses').select('*').eq('user_id', userId).eq('month', currentMonthKey),
+    client.from('planned_expenses').select('*').eq('user_id', userId).in('month', [prevMonthKey, currentMonthKey]),
     client.from('planned_incomes').select('*').eq('user_id', userId).eq('is_received', false).gte('expected_date', monthStartIso).lte('expected_date', monthEndIso).order('expected_date', { ascending: true }),
     client.from('wishlist_items').select('*').eq('user_id', userId).neq('status', 'purchased'),
     getLiveExchangeRates(),
@@ -277,7 +292,8 @@ export async function calculateFinanceSnapshot(
   const monthlyLivingBudget = livingExpensesUah + holidayReserveUah
 
   // 3. Unified Debt, Planned Expense Envelopes & Mandatory Obligations
-  const allMonthPlanned = (!planRes.error ? (planRes.data || []) : []) as PlannedExpense[]
+  const recentPlannedExpenses = (!planRes.error ? (planRes.data || []) : []) as PlannedExpense[]
+  const allMonthPlanned = recentPlannedExpenses.filter(p => p.month === currentMonthKey)
   const unpaidPlanned = allMonthPlanned.filter(p => !p.is_paid)
   const activeWishlist = (!wishRes.error ? (wishRes.data || []) : []) as WishlistItem[]
 
@@ -411,20 +427,25 @@ export async function calculateFinanceSnapshot(
 
   const maxAllowedDebtPaymentUah = mandatoryRemainingThisMonthUah + windowMath.projectedFreeCashEndOfMonth
 
-  // 5b. Cash-capped Safe-to-Spend (weekly & monthly)
-  const todayDay = now.getDate()
-  const paidMandatoryEstimateMonth = bills
-    .filter(b => Number(b.due_day) <= todayDay)
-    .reduce((s, b) => s + toUah(Number(b.amount || 0), b.currency), 0)
-    + installments
-      .filter(i => Number(i.payment_day) <= todayDay)
-      .reduce((s, i) => s + toUah(Number(i.monthly_payment || 0), i.currency), 0)
-  const effectiveMonthSpentUah = Math.max(0, Math.round(monthSpentUah - paidMandatoryEstimateMonth))
+  // 5b. Daily Safe-to-Spend (strictly filtered to daily_categories, excluding transfers, exclude_from_daily & planned envelopes/tags, capped DOWN ONLY by realAvailableCash)
+  const dailyWeeklyLimitUah = resolveDailyWeeklyLimitUah(settings)
+  const excludePlannedFromDaily = resolveExcludePlannedFromDaily(settings)
+  const dailyStats = computeDailySpentStats({
+    transactions: txs,
+    categories: (catRes.data || []) as Array<{ id: string; name: string; type?: string }>,
+    plannedExpenses: recentPlannedExpenses,
+    dailyCategories: Array.isArray(settings?.daily_categories) ? settings.daily_categories : null,
+    excludePlannedFromDaily,
+    getTxUah: (tx: any) => getTxAmountUah(tx, rates),
+    refDate: now,
+  })
+
+  const dailyMonthLimitUah = computeDailyBudgetPeriodLimit(dailyWeeklyLimitUah, 'month', monthRange.daysInMonth)
 
   const safeToSpendWeek = computeSafeToSpendMath({
     mode: 'week',
-    budgetLimitUah: weeklyLivingBudget,
-    spentInPeriodUah: Math.round(weekSpentUah),
+    budgetLimitUah: dailyWeeklyLimitUah,
+    spentInPeriodUah: dailyStats.weekDailySpentUah,
     currentOwnCash,
     obligationsUntilIncome: windowMath.obligationsUntilIncome,
     daysLeftInPeriod: getDaysRemainingInWeekInclusive(now),
@@ -434,8 +455,8 @@ export async function calculateFinanceSnapshot(
 
   const safeToSpendMonth = computeSafeToSpendMath({
     mode: 'month',
-    budgetLimitUah: livingExpensesUah,
-    spentInPeriodUah: effectiveMonthSpentUah,
+    budgetLimitUah: dailyMonthLimitUah,
+    spentInPeriodUah: dailyStats.monthDailySpentUah,
     currentOwnCash,
     obligationsUntilIncome: windowMath.obligationsUntilIncome,
     daysLeftInPeriod: monthRange.daysRemainingInclusive,
@@ -534,9 +555,16 @@ export async function calculateFinanceSnapshot(
     projectedFreeCashEndOfMonth: windowMath.projectedFreeCashEndOfMonth,
 
     realAvailableCash: safeToSpendWeek.realAvailableCash,
+    dailyWeeklyLimitUah,
+    dailyCategories: dailyStats.resolvedCategories.map(c => c.name),
+    excludePlannedFromDaily,
     weeklyLivingBudget,
     weekSpentUah: Math.round(weekSpentUah),
     monthSpentUah: Math.round(monthSpentUah),
+    todayDailySpentUah: dailyStats.todayDailySpentUah,
+    weekDailySpentUah: dailyStats.weekDailySpentUah,
+    monthDailySpentUah: dailyStats.monthDailySpentUah,
+    last30dDailySpentUah: dailyStats.last30dDailySpentUah,
     theoreticalRemainingWeek: safeToSpendWeek.theoreticalRemaining,
     actualSafeToSpendWeek: safeToSpendWeek.actualSafeToSpend,
     actualDailySafeToSpendWeek: safeToSpendWeek.actualDailySafeToSpend,

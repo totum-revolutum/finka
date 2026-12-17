@@ -30,6 +30,9 @@ const DEFAULT_SETTINGS: UserSettings = {
   holiday_reserve_uah: 0,
   debt_payoff_strategy: 'balanced',
   extra_debt_payment_uah: 0,
+  daily_categories: null,
+  daily_weekly_limit: 5000,
+  exclude_planned_from_daily: true,
   theme: 'system',
 }
 
@@ -137,12 +140,16 @@ export function useFinanceStore() {
       }))
       categoryRules.value = ruleRes.data || []
       const localTxPlanLinks = readLocalStringMap(LOCAL_TX_PLAN_LINKS_KEY)
+      const localTxExcludeDaily = readLocalStringMap(LOCAL_TX_EXCLUDE_DAILY_KEY)
       transactions.value = (txRes.data || []).map((t: any) => ({
         ...t,
         amount: Number(t.amount),
         amount_uah: Number(t.amount_uah),
         exchange_rate: Number(t.exchange_rate),
         planned_expense_id: t.planned_expense_id ?? localTxPlanLinks[t.id] ?? null,
+        exclude_from_daily: t.exclude_from_daily !== undefined && t.exclude_from_daily !== null
+          ? Boolean(t.exclude_from_daily)
+          : localTxExcludeDaily[t.id] === '1',
       }))
       assets.value = (assetRes.data || []).map((a: any) => ({
         ...a,
@@ -160,6 +167,11 @@ export function useFinanceStore() {
         delta_pct: r.delta_pct != null ? Number(r.delta_pct) : null,
       }))
       if (setRes.data) {
+        const localDaily = readLocalDailySettings()
+        const dbHasDailyCategories = Object.prototype.hasOwnProperty.call(setRes.data, 'daily_categories')
+        const dbHasDailyLimit = Object.prototype.hasOwnProperty.call(setRes.data, 'daily_weekly_limit')
+        const dbHasExcludePlanned = Object.prototype.hasOwnProperty.call(setRes.data, 'exclude_planned_from_daily')
+
         settings.value = {
           ...DEFAULT_SETTINGS,
           ...setRes.data,
@@ -170,6 +182,15 @@ export function useFinanceStore() {
           holiday_reserve_uah: Number(setRes.data.holiday_reserve_uah ?? 0),
           debt_payoff_strategy: setRes.data.debt_payoff_strategy || 'balanced',
           extra_debt_payment_uah: Number(setRes.data.extra_debt_payment_uah ?? 0),
+          daily_categories: dbHasDailyCategories
+            ? (Array.isArray(setRes.data.daily_categories) ? setRes.data.daily_categories : null)
+            : (localDaily?.daily_categories ?? null),
+          daily_weekly_limit: dbHasDailyLimit
+            ? (setRes.data.daily_weekly_limit != null ? Number(setRes.data.daily_weekly_limit) : null)
+            : (localDaily?.daily_weekly_limit ?? 5000),
+          exclude_planned_from_daily: dbHasExcludePlanned
+            ? Boolean(setRes.data.exclude_planned_from_daily)
+            : (localDaily?.exclude_planned_from_daily ?? true),
         }
       }
 
@@ -346,6 +367,7 @@ export function useFinanceStore() {
     description: string
     occurred_at: string
     planned_expense_id?: string | null
+    exclude_from_daily?: boolean
     source?: 'manual' | 'pdf_import' | 'demo'
     tx_hash?: string | null
   }) {
@@ -379,6 +401,7 @@ export function useFinanceStore() {
         tx_hash: txHash,
         transfer_pair_id: null,
         planned_expense_id: payload.planned_expense_id || null,
+        exclude_from_daily: Boolean(payload.exclude_from_daily),
         source: payload.source || 'manual',
         is_demo: true,
       }
@@ -408,23 +431,44 @@ export function useFinanceStore() {
       tx_hash: payload.source === 'manual' ? `${txHash}-${Date.now()}` : txHash,
       source: payload.source || 'manual',
       ...(payload.planned_expense_id ? { planned_expense_id: payload.planned_expense_id } : {}),
+      ...(payload.exclude_from_daily ? { exclude_from_daily: true } : {}),
     }
 
     let usedLocalTxPlanLinkFallback = false
+    let usedLocalTxExcludeDailyFallback = false
     let { data, error: insErr } = await supabase
       .from('transactions')
       .insert(txInsertPayload)
       .select('*')
       .single()
 
-    if (insErr && /planned_expense_id/i.test(String(insErr.message || ''))) {
-      usedLocalTxPlanLinkFallback = true
-      const { planned_expense_id: _omitPlanId, ...withoutPlanLink } = txInsertPayload
-      const retry = await supabase
+    if (insErr && /planned_expense_id|exclude_from_daily/i.test(String(insErr.message || ''))) {
+      const msg = String(insErr.message || '')
+      const retryPayload = { ...txInsertPayload }
+      if (/planned_expense_id/i.test(msg)) {
+        usedLocalTxPlanLinkFallback = true
+        delete retryPayload.planned_expense_id
+      }
+      if (/exclude_from_daily/i.test(msg)) {
+        usedLocalTxExcludeDailyFallback = true
+        delete retryPayload.exclude_from_daily
+      }
+      let retry = await supabase
         .from('transactions')
-        .insert(withoutPlanLink)
+        .insert(retryPayload)
         .select('*')
         .single()
+      if (retry.error && /planned_expense_id|exclude_from_daily/i.test(String(retry.error.message || ''))) {
+        usedLocalTxPlanLinkFallback = true
+        usedLocalTxExcludeDailyFallback = true
+        delete retryPayload.planned_expense_id
+        delete retryPayload.exclude_from_daily
+        retry = await supabase
+          .from('transactions')
+          .insert(retryPayload)
+          .select('*')
+          .single()
+      }
       data = retry.data
       insErr = retry.error
     }
@@ -443,6 +487,9 @@ export function useFinanceStore() {
     if (data?.id && payload.planned_expense_id) {
       writeLocalStringMapEntry(LOCAL_TX_PLAN_LINKS_KEY, data.id, payload.planned_expense_id)
     }
+    if (data?.id && payload.exclude_from_daily !== undefined) {
+      writeLocalStringMapEntry(LOCAL_TX_EXCLUDE_DAILY_KEY, data.id, payload.exclude_from_daily ? '1' : null)
+    }
 
     const normalized: Transaction = {
       ...data,
@@ -450,6 +497,9 @@ export function useFinanceStore() {
       amount_uah: Number(data.amount_uah),
       exchange_rate: Number(data.exchange_rate),
       planned_expense_id: data.planned_expense_id ?? (usedLocalTxPlanLinkFallback ? (payload.planned_expense_id || null) : null),
+      exclude_from_daily: data.exclude_from_daily !== undefined && data.exclude_from_daily !== null
+        ? Boolean(data.exclude_from_daily)
+        : (usedLocalTxExcludeDailyFallback ? Boolean(payload.exclude_from_daily) : Boolean(payload.exclude_from_daily)),
     }
     transactions.value = [normalized, ...transactions.value].sort(
       (a, b) => new Date(b.occurred_at).getTime() - new Date(a.occurred_at).getTime(),
@@ -624,7 +674,7 @@ export function useFinanceStore() {
 
   async function updateTransaction(
     id: string,
-    patch: Partial<Pick<Transaction, 'category_id' | 'type' | 'merchant' | 'description' | 'account_id' | 'amount' | 'currency' | 'occurred_at' | 'planned_expense_id'>>,
+    patch: Partial<Pick<Transaction, 'category_id' | 'type' | 'merchant' | 'description' | 'account_id' | 'amount' | 'currency' | 'occurred_at' | 'planned_expense_id' | 'exclude_from_daily'>>,
   ) {
     const prev = transactions.value.find(t => t.id === id)
     if (!prev) return
@@ -685,6 +735,7 @@ export function useFinanceStore() {
     }
 
     let usedLocalTxPlanLinkFallback = false
+    let usedLocalTxExcludeDailyFallback = false
     let { data, error: updErr } = await supabase
       .from('transactions')
       .update(dbPatch)
@@ -692,15 +743,35 @@ export function useFinanceStore() {
       .select('*')
       .single()
 
-    if (updErr && /planned_expense_id/i.test(String(updErr.message || ''))) {
-      usedLocalTxPlanLinkFallback = true
-      const { planned_expense_id: _omitPlanId, ...withoutPlanLink } = dbPatch
-      const retry = await supabase
+    if (updErr && /planned_expense_id|exclude_from_daily/i.test(String(updErr.message || ''))) {
+      const msg = String(updErr.message || '')
+      const retryPatch = { ...dbPatch }
+      if (/planned_expense_id/i.test(msg)) {
+        usedLocalTxPlanLinkFallback = true
+        delete retryPatch.planned_expense_id
+      }
+      if (/exclude_from_daily/i.test(msg)) {
+        usedLocalTxExcludeDailyFallback = true
+        delete retryPatch.exclude_from_daily
+      }
+      let retry = await supabase
         .from('transactions')
-        .update(withoutPlanLink)
+        .update(retryPatch)
         .eq('id', id)
         .select('*')
         .single()
+      if (retry.error && /planned_expense_id|exclude_from_daily/i.test(String(retry.error.message || ''))) {
+        usedLocalTxPlanLinkFallback = true
+        usedLocalTxExcludeDailyFallback = true
+        delete retryPatch.planned_expense_id
+        delete retryPatch.exclude_from_daily
+        retry = await supabase
+          .from('transactions')
+          .update(retryPatch)
+          .eq('id', id)
+          .select('*')
+          .single()
+      }
       data = retry.data
       updErr = retry.error
     }
@@ -709,6 +780,9 @@ export function useFinanceStore() {
 
     if (patch.planned_expense_id !== undefined) {
       writeLocalStringMapEntry(LOCAL_TX_PLAN_LINKS_KEY, id, patch.planned_expense_id || null)
+    }
+    if (patch.exclude_from_daily !== undefined) {
+      writeLocalStringMapEntry(LOCAL_TX_EXCLUDE_DAILY_KEY, id, patch.exclude_from_daily ? '1' : null)
     }
 
     if (financialImpactChanged) {
@@ -741,6 +815,11 @@ export function useFinanceStore() {
         planned_expense_id: patch.planned_expense_id !== undefined
           ? (data.planned_expense_id ?? (usedLocalTxPlanLinkFallback ? (patch.planned_expense_id || null) : null))
           : (data.planned_expense_id ?? transactions.value[idx].planned_expense_id ?? null),
+        exclude_from_daily: patch.exclude_from_daily !== undefined
+          ? (data.exclude_from_daily !== undefined && data.exclude_from_daily !== null
+              ? Boolean(data.exclude_from_daily)
+              : (usedLocalTxExcludeDailyFallback ? Boolean(patch.exclude_from_daily) : Boolean(patch.exclude_from_daily)))
+          : Boolean(data.exclude_from_daily ?? transactions.value[idx].exclude_from_daily),
       }
     }
   }
@@ -805,12 +884,29 @@ export function useFinanceStore() {
   async function saveSettings(patch: Partial<UserSettings>) {
     const uid = getUserId()
     if (!uid) return
-    const next = { ...settings.value, ...patch, user_id: uid }
+    const next: UserSettings = { ...settings.value, ...patch, user_id: uid }
+    writeLocalDailySettings({
+      daily_categories: next.daily_categories ?? null,
+      daily_weekly_limit: next.daily_weekly_limit ?? null,
+      exclude_planned_from_daily: next.exclude_planned_from_daily ?? true,
+    })
+
     if (!isDemoPreview.value) {
-      let { error: err } = await supabase.from('user_settings').upsert(next, { onConflict: 'user_id' })
-      if (err && /holiday_reserve_uah/i.test(String(err.message || ''))) {
-        const { holiday_reserve_uah: _omit, ...withoutHoliday } = next
-        const retry = await supabase.from('user_settings').upsert(withoutHoliday, { onConflict: 'user_id' })
+      let payload: Record<string, any> = { ...next }
+      let { error: err } = await supabase.from('user_settings').upsert(payload, { onConflict: 'user_id' })
+      if (err && /daily_categories|daily_weekly_limit|exclude_planned_from_daily|holiday_reserve_uah/i.test(String(err.message || ''))) {
+        const {
+          daily_categories: _dc,
+          daily_weekly_limit: _dl,
+          exclude_planned_from_daily: _ep,
+          ...withoutDaily
+        } = payload
+        payload = withoutDaily
+        let retry = await supabase.from('user_settings').upsert(payload, { onConflict: 'user_id' })
+        if (retry.error && /holiday_reserve_uah/i.test(String(retry.error.message || ''))) {
+          const { holiday_reserve_uah: _omit, ...withoutHoliday } = payload
+          retry = await supabase.from('user_settings').upsert(withoutHoliday, { onConflict: 'user_id' })
+        }
         err = retry.error
       }
       if (err) throw err
@@ -881,6 +977,39 @@ export function useFinanceStore() {
   const LOCAL_MIN_PAY_KEY = 'finka-account-min-payments-v1'
   const LOCAL_PLAN_TAGS_KEY = 'finka-plan-linked-tags-v1'
   const LOCAL_TX_PLAN_LINKS_KEY = 'finka-tx-plan-links-v1'
+  const LOCAL_TX_EXCLUDE_DAILY_KEY = 'finka-tx-exclude-daily-v1'
+  const LOCAL_DAILY_SETTINGS_KEY = 'finka-daily-settings-v1'
+
+  function readLocalDailySettings(): {
+    daily_categories?: string[] | null
+    daily_weekly_limit?: number | null
+    exclude_planned_from_daily?: boolean
+  } | null {
+    if (!import.meta.client) return null
+    try {
+      const raw = localStorage.getItem(LOCAL_DAILY_SETTINGS_KEY)
+      if (!raw) return null
+      const parsed = JSON.parse(raw)
+      return parsed && typeof parsed === 'object' ? parsed : null
+    }
+    catch {
+      return null
+    }
+  }
+
+  function writeLocalDailySettings(value: {
+    daily_categories: string[] | null
+    daily_weekly_limit: number | null
+    exclude_planned_from_daily: boolean
+  }) {
+    if (!import.meta.client) return
+    try {
+      localStorage.setItem(LOCAL_DAILY_SETTINGS_KEY, JSON.stringify(value))
+    }
+    catch {
+      // ignore storage errors
+    }
+  }
 
   function readLocalStringMap(storageKey: string): Record<string, string> {
     if (!import.meta.client) return {}

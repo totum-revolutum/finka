@@ -40,6 +40,9 @@ export function buildLocalPreviewData(): {
     holiday_reserve_uah: 0,
     debt_payoff_strategy: 'balanced',
     extra_debt_payment_uah: 0,
+    daily_categories: null,
+    daily_weekly_limit: 5000,
+    exclude_planned_from_daily: true,
     theme: 'dark',
   }
 

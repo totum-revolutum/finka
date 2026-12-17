@@ -17,7 +17,22 @@ export interface UserSettings {
   holiday_reserve_uah: number
   debt_payoff_strategy: DebtPayoffStrategy
   extra_debt_payment_uah: number
+  daily_categories?: string[] | null
+  daily_weekly_limit?: number | null
+  exclude_planned_from_daily?: boolean
   theme: 'light' | 'dark' | 'system'
+}
+
+export interface DailyLimitRecommendation {
+  recommendedWeeklyLimitUah: number
+  recommendedDailyLimitUah: number
+  avgWeeklyDailySpend30dUah: number
+  totalDailySpend30dUah: number
+  daysAnalyzed: number
+  includedCategories: string[]
+  excludedTransactionsCount: number
+  rationale: string
+  modelUsed: string
 }
 
 export interface Installment {
@@ -163,6 +178,7 @@ export interface Transaction {
   tx_hash: string | null
   transfer_pair_id: string | null
   planned_expense_id?: string | null
+  exclude_from_daily?: boolean
   source: 'manual' | 'pdf_import' | 'demo'
   is_demo: boolean
   metadata?: Record<string, unknown>

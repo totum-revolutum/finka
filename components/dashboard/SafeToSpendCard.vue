@@ -1,6 +1,15 @@
 <script setup lang="ts">
-import { AlertTriangle, Check, Loader2, ShieldCheck, SlidersHorizontal, Sparkles, X } from 'lucide-vue-next'
-import type { DebtPayoffPlan, DebtPayoffStrategy } from '~/types/finance'
+import { AlertTriangle, Check, Info, Loader2, ShieldCheck, SlidersHorizontal, Sparkles, X } from 'lucide-vue-next'
+import type { DailyLimitRecommendation, DebtPayoffStrategy } from '~/types/finance'
+import {
+  computeDailyBudgetPeriodLimit,
+  computeDailySpentStats,
+  DEFAULT_DAILY_WEEKLY_LIMIT_UAH,
+  isDefaultDailyCategoryName,
+  normalizeCategoryName,
+  resolveDailyWeeklyLimitUah,
+  resolveExcludePlannedFromDaily,
+} from '~/utils/dailyBudget'
 import { computeSafeToSpendMath, type NextPlannedIncomeRef } from '~/utils/financeWindow'
 import { formatMoney, getDaysRemainingInWeekInclusive, getMonthRange } from '~/utils/format'
 
@@ -20,81 +29,113 @@ const props = defineProps<{
 }>()
 
 const store = useFinanceStore()
-const { toUah } = useRates()
+const { txToUah } = useRates()
+const runtimeConfig = useRuntimeConfig()
+const isDemoPreview = computed(() => Boolean(runtimeConfig.public.isDemoPreview))
 
 const mode = ref<'week' | 'month'>('week')
 const editing = ref(false)
 const saving = ref(false)
 const aiSyncing = ref(false)
 const aiNotice = ref<string | null>(null)
+const saveError = ref<string | null>(null)
 
+const isDecember = computed(() => new Date().getMonth() === 11)
+const monthRange = computed(() => getMonthRange())
+const daysLeftWeek = computed(() => getDaysRemainingInWeekInclusive())
+const daysLeftMonth = computed(() => monthRange.value.daysRemainingInclusive)
+const daysLeft = computed(() => (mode.value === 'week' ? daysLeftWeek.value : daysLeftMonth.value))
+
+const expenseCategories = computed(() =>
+  store.categories.value.filter(c => c.type === 'expense'),
+)
+
+const dailyWeeklyLimit = computed(() => resolveDailyWeeklyLimitUah(store.settings.value))
+const excludePlanned = computed(() => resolveExcludePlannedFromDaily(store.settings.value))
+
+// Daily-only filtered spending (excludes transfers, non-daily categories, exclude_from_daily & plan envelopes/tags)
+const dailyStats = computed(() =>
+  computeDailySpentStats({
+    transactions: store.transactions.value,
+    categories: store.categories.value,
+    plannedExpenses: store.plannedExpenses.value,
+    dailyCategories: store.settings.value.daily_categories ?? null,
+    excludePlannedFromDaily: excludePlanned.value,
+    getTxUah: txToUah,
+  }),
+)
+
+// Form state for settings panel
+const formDailyWeeklyLimit = ref<number>(dailyWeeklyLimit.value)
+const formDailyCategories = ref<string[]>([])
+const formExcludePlanned = ref<boolean>(excludePlanned.value)
 const formIncome = ref(store.settings.value.expected_monthly_income_uah || store.settings.value.monthly_budget_uah)
 const formStrategy = ref<DebtPayoffStrategy>(store.settings.value.debt_payoff_strategy || 'balanced')
 const formMonthlyLife = ref(store.settings.value.monthly_budget_uah || 20000)
 const formHolidayReserve = ref(store.settings.value.holiday_reserve_uah || 0)
-const isDecember = computed(() => new Date().getMonth() === 11)
+
+function syncFormFromStore() {
+  const s = store.settings.value
+  formDailyWeeklyLimit.value = resolveDailyWeeklyLimitUah(s)
+  formExcludePlanned.value = resolveExcludePlannedFromDaily(s)
+  formDailyCategories.value = dailyStats.value.resolvedCategories.map(c => c.name)
+  formIncome.value = s.expected_monthly_income_uah || s.monthly_budget_uah
+  formStrategy.value = s.debt_payoff_strategy || 'balanced'
+  formMonthlyLife.value = s.monthly_budget_uah
+  formHolidayReserve.value = s.holiday_reserve_uah || 0
+  saveError.value = null
+}
+
+watch(editing, (isOpen) => {
+  if (isOpen) syncFormFromStore()
+})
 
 watch(
   () => store.settings.value,
-  (s) => {
-    formIncome.value = s.expected_monthly_income_uah || s.monthly_budget_uah
-    formStrategy.value = s.debt_payoff_strategy || 'balanced'
-    formMonthlyLife.value = s.monthly_budget_uah
-    formHolidayReserve.value = s.holiday_reserve_uah || 0
+  () => {
+    if (!editing.value) syncFormFromStore()
   },
   { deep: true },
 )
 
-const daysLeftWeek = computed(() => getDaysRemainingInWeekInclusive())
-const daysLeftMonth = computed(() => getMonthRange().daysRemainingInclusive)
-const daysLeft = computed(() => (mode.value === 'week' ? daysLeftWeek.value : daysLeftMonth.value))
+function isCategorySelectedInForm(catName: string): boolean {
+  const norm = normalizeCategoryName(catName)
+  return formDailyCategories.value.some(n => normalizeCategoryName(n) === norm)
+}
 
-// Mandatory obligations already due earlier this month (to avoid double-subtracting them from monthSpentUah)
-const paidMandatoryEstimateMonth = computed(() => {
-  const todayDay = new Date().getDate()
-  const billsPaid = store.recurringBills.value
-    .filter(b => b.due_day <= todayDay)
-    .reduce((s, b) => s + toUah(b.amount, b.currency), 0)
-  const instPaid = store.installments.value
-    .filter(i => i.payment_day <= todayDay)
-    .reduce((s, i) => s + toUah(i.monthly_payment, i.currency), 0)
-  return billsPaid + instPaid
-})
+function toggleCategoryInForm(catName: string) {
+  const norm = normalizeCategoryName(catName)
+  if (isCategorySelectedInForm(catName)) {
+    formDailyCategories.value = formDailyCategories.value.filter(n => normalizeCategoryName(n) !== norm)
+  }
+  else {
+    formDailyCategories.value = [...formDailyCategories.value, catName]
+  }
+}
 
-// Monthly & weekly life budgets (automatically set by AI or derived cleanly from income - mandatory)
-const monthlyLifeBudget = computed(() => {
-  const savedMonthly = Number(store.settings.value.monthly_budget_uah) || 0
-  if (savedMonthly > 0) return savedMonthly
+function resetCategoriesToDefault() {
+  formDailyCategories.value = expenseCategories.value
+    .filter(c => isDefaultDailyCategoryName(c.name))
+    .map(c => c.name)
+}
 
-  const income = store.settings.value.expected_monthly_income_uah || props.monthIncomeUah || 30000
-  const mandatory = (props.monthlyBillsUah || 0) + (props.monthlyInstallmentsUah || 0) + (props.monthlyCreditInterestUah || 0)
-  const free = Math.max(0, income - mandatory)
-  const extraDebt = (props.totalDebtUah || 0) > 0
-    ? (store.settings.value.extra_debt_payment_uah || Math.round(free * 0.35))
-    : 0
-  return Math.max(0, Math.round(free - extraDebt))
-})
-
-const weeklyLifeBudget = computed(() => {
-  const savedWeekly = Number(store.settings.value.weekly_budget_uah) || 0
-  if (savedWeekly > 0) return savedWeekly
-  return Math.round(monthlyLifeBudget.value / 4.33)
-})
-
-// Adjust monthSpent so already-paid rent/bills/installments aren't subtracted twice from the life budget
-const effectiveSpent = computed(() => {
-  if (mode.value === 'week') return props.weekSpentUah
-  return Math.max(0, props.monthSpentUah - paidMandatoryEstimateMonth.value)
-})
+const formMonthlyPreviewUah = computed(() =>
+  computeDailyBudgetPeriodLimit(formDailyWeeklyLimit.value || 0, 'month', monthRange.value.daysInMonth),
+)
 
 const activePeriodLimit = computed(() =>
-  mode.value === 'week' ? weeklyLifeBudget.value : monthlyLifeBudget.value,
+  computeDailyBudgetPeriodLimit(dailyWeeklyLimit.value, mode.value, monthRange.value.daysInMonth),
+)
+
+const effectiveSpent = computed(() =>
+  mode.value === 'week' ? dailyStats.value.weekDailySpentUah : dailyStats.value.monthDailySpentUah,
 )
 
 const effectiveOwnCashUah = computed(() =>
   props.currentOwnCashUah !== undefined ? props.currentOwnCashUah : props.totalLiquidUah,
 )
 
+// Ceiling rule (DOWN ONLY): actualSafeToSpend = Math.max(0, Math.min(theoreticalRemaining, realAvailableCash))
 const safeMath = computed(() =>
   computeSafeToSpendMath({
     mode: mode.value,
@@ -107,6 +148,24 @@ const safeMath = computed(() =>
     nextIncome: props.nextIncome ?? null,
   }),
 )
+
+const includedCategoriesTooltip = computed(() => {
+  const names = dailyStats.value.resolvedCategories.map(c => c.name)
+  return names.length > 0
+    ? `У щоденному ліміті: ${names.join(', ')}`
+    : 'Оберіть категорії щоденного життя у налаштуваннях віджета'
+})
+
+const filterTooltip = computed(() => {
+  const parts = ['Перекази та разові покупки («Не враховувати в денному ліміті») виключено.']
+  if (excludePlanned.value) {
+    parts.push('Транзакції з прив\'язкою до плану або тегом конверта (напр. #подарунки) також виключено.')
+  }
+  if (dailyStats.value.excludedCountWeek > 0) {
+    parts.push(`За цей тиждень відфільтровано операцій: ${dailyStats.value.excludedCountWeek}.`)
+  }
+  return parts.join(' ')
+})
 
 const cashBreakdownTooltip = computed(() => {
   const own = formatMoney(effectiveOwnCashUah.value, 'UAH', { decimals: 0 })
@@ -126,12 +185,28 @@ async function recalcWithAi() {
   aiSyncing.value = true
   aiNotice.value = null
   try {
-    const plan = await $fetch<DebtPayoffPlan>('/api/debts/plan', { method: 'POST' })
-    await store.loadAll(true)
-    aiNotice.value = `ШІ виставив ліміт: ${formatMoney(plan.recommendedLifeBudget.totalMonthlyUah, 'UAH', { decimals: 0 })}/міс (${formatMoney(plan.recommendedLifeBudget.dailySafeToSpendUah, 'UAH', { decimals: 0 })}/день)`
+    if (isDemoPreview.value) {
+      const avgWeekly = dailyStats.value.avgWeeklyDailySpend30dUah
+      const recommendedWeekly = avgWeekly > 0
+        ? Math.max(500, Math.round((avgWeekly * 0.95) / 100) * 100)
+        : DEFAULT_DAILY_WEEKLY_LIMIT_UAH
+      await store.saveSettings({ daily_weekly_limit: recommendedWeekly })
+      aiNotice.value = `ШІ виставив щоденний ліміт: ${formatMoney(recommendedWeekly, 'UAH', { decimals: 0 })}/тижд. (${formatMoney(Math.round(recommendedWeekly / 7), 'UAH', { decimals: 0 })}/день)`
+      return
+    }
+
+    const rec = await $fetch<DailyLimitRecommendation>('/api/budget/daily-limit', {
+      method: 'POST',
+      body: {
+        dailyCategories: store.settings.value.daily_categories ?? null,
+        excludePlannedFromDaily: excludePlanned.value,
+      },
+    })
+    await store.saveSettings({ daily_weekly_limit: rec.recommendedWeeklyLimitUah })
+    aiNotice.value = `ШІ виставив ліміт: ${formatMoney(rec.recommendedWeeklyLimitUah, 'UAH', { decimals: 0 })}/тижд. (${formatMoney(rec.recommendedDailyLimitUah, 'UAH', { decimals: 0 })}/день) — ${rec.rationale}`
   }
   catch {
-    aiNotice.value = 'Не вдалося перерахувати через ШІ. Спробуйте за кілька секунд.'
+    aiNotice.value = 'Не вдалося перерахувати щоденний ліміт через ШІ. Спробуйте за кілька секунд.'
   }
   finally {
     aiSyncing.value = false
@@ -140,9 +215,14 @@ async function recalcWithAi() {
 
 async function saveLimits() {
   saving.value = true
+  saveError.value = null
   try {
-    const monthlyVal = Math.max(0, Number(formMonthlyLife.value) || 0)
+    const weeklyDailyVal = Math.max(0, Math.round(Number(formDailyWeeklyLimit.value) || 0))
+    const monthlyVal = Math.max(0, Math.round(Number(formMonthlyLife.value) || 0))
     await store.saveSettings({
+      daily_weekly_limit: weeklyDailyVal > 0 ? weeklyDailyVal : DEFAULT_DAILY_WEEKLY_LIMIT_UAH,
+      daily_categories: [...formDailyCategories.value],
+      exclude_planned_from_daily: Boolean(formExcludePlanned.value),
       expected_monthly_income_uah: Math.max(0, Number(formIncome.value) || 0),
       monthly_budget_uah: monthlyVal,
       weekly_budget_uah: Math.round(monthlyVal / 4.33),
@@ -150,6 +230,9 @@ async function saveLimits() {
       debt_payoff_strategy: formStrategy.value,
     })
     editing.value = false
+  }
+  catch (e: any) {
+    saveError.value = e?.message || 'Не вдалося зберегти налаштування'
   }
   finally {
     saving.value = false
@@ -160,9 +243,9 @@ async function saveLimits() {
 <template>
   <div class="card-surface p-5 space-y-4">
     <div class="flex items-start justify-between gap-2">
-      <div class="flex items-center gap-2.5">
+      <div class="flex items-start gap-2.5 min-w-0">
         <div
-          class="w-9 h-9 rounded-xl flex items-center justify-center shrink-0"
+          class="w-9 h-9 rounded-xl flex items-center justify-center shrink-0 mt-0.5"
           :class="
             safeMath.actualDailySafeToSpend <= 0
               ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400'
@@ -173,20 +256,32 @@ async function saveLimits() {
         >
           <ShieldCheck class="w-5 h-5" />
         </div>
-        <div>
+        <div class="min-w-0">
           <h3 class="font-semibold text-sm">Safe-to-Spend (на життя)</h3>
-          <p class="text-xs text-slate-500 dark:text-zinc-400">
-            <template v-if="safeMath.isCashConstrained && safeMath.nextIncome">
-              На їжу й себе · ще {{ safeMath.effectiveDays }} дн. до «{{ safeMath.nextIncome.title }}»
-            </template>
-            <template v-else>
-              На їжу й себе · ще {{ daysLeft }} дн. ({{ mode === 'week' ? 'тиждень' : 'місяць' }})
-            </template>
-          </p>
+          <div class="flex items-center gap-1.5 flex-wrap mt-0.5">
+            <p
+              class="text-xs text-slate-500 dark:text-zinc-400 truncate"
+              :title="includedCategoriesTooltip"
+            >
+              <template v-if="safeMath.isCashConstrained && safeMath.nextIncome">
+                {{ dailyStats.shortSummary }} • ще {{ safeMath.effectiveDays }} дн. до «{{ safeMath.nextIncome.title }}»
+              </template>
+              <template v-else>
+                {{ dailyStats.shortSummary }} • ще {{ daysLeft }} дн.
+              </template>
+            </p>
+            <span
+              class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-medium bg-slate-100 dark:bg-zinc-800 text-slate-500 dark:text-zinc-400 cursor-help shrink-0"
+              :title="filterTooltip"
+            >
+              <Info class="w-3 h-3 shrink-0" />
+              <span>{{ excludePlanned ? 'без плану й разових' : 'без разових' }}</span>
+            </span>
+          </div>
         </div>
       </div>
 
-      <div class="flex items-center gap-1">
+      <div class="flex items-center gap-1 shrink-0">
         <div class="inline-flex p-0.5 rounded-lg bg-slate-100 dark:bg-zinc-800 text-[11px] font-medium">
           <button
             type="button"
@@ -207,8 +302,9 @@ async function saveLimits() {
         </div>
         <button
           type="button"
-          class="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-zinc-800 transition"
-          title="Ручні налаштування"
+          class="p-1.5 rounded-lg transition"
+          :class="editing ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400' : 'text-slate-400 hover:bg-slate-100 dark:hover:bg-zinc-800'"
+          title="Налаштування щоденного ліміту"
           @click="editing = !editing"
         >
           <SlidersHorizontal class="w-4 h-4" />
@@ -265,23 +361,32 @@ async function saveLimits() {
         />
       </div>
 
-      <div v-if="safeMath.isCashConstrained" class="text-xs text-slate-500 dark:text-zinc-400 tabular-nums" :title="cashBreakdownTooltip">
-        Реально є:
-        <strong :class="safeMath.actualSafeToSpend > 0 ? 'text-amber-700 dark:text-amber-300' : 'text-rose-500'">
-          {{ formatMoney(safeMath.actualSafeToSpend, 'UAH', { decimals: 0 }) }}
-        </strong>
-        (плановий ліміт {{ mode === 'week' ? 'тижня' : 'місяця' }}: {{ formatMoney(activePeriodLimit, 'UAH', { decimals: 0 }) }})
-      </div>
-      <div v-else class="text-xs text-slate-500 dark:text-zinc-400 tabular-nums">
-        Залишок:
-        <strong :class="safeMath.theoreticalRemaining >= 0 ? 'text-slate-800 dark:text-zinc-200' : 'text-rose-500'">
-          {{ formatMoney(safeMath.theoreticalRemaining, 'UAH', { decimals: 0 }) }}
-        </strong>
-        із {{ formatMoney(activePeriodLimit, 'UAH', { decimals: 0 }) }}
+      <div class="flex items-center justify-between gap-2 flex-wrap text-xs text-slate-500 dark:text-zinc-400 tabular-nums">
+        <div v-if="safeMath.isCashConstrained" :title="cashBreakdownTooltip">
+          Реально є:
+          <strong :class="safeMath.actualSafeToSpend > 0 ? 'text-amber-700 dark:text-amber-300' : 'text-rose-500'">
+            {{ formatMoney(safeMath.actualSafeToSpend, 'UAH', { decimals: 0 }) }}
+          </strong>
+          (плановий ліміт {{ mode === 'week' ? 'тижня' : 'місяця' }}: {{ formatMoney(activePeriodLimit, 'UAH', { decimals: 0 }) }})
+        </div>
+        <div v-else>
+          Залишок:
+          <strong :class="safeMath.theoreticalRemaining >= 0 ? 'text-slate-800 dark:text-zinc-200' : 'text-rose-500'">
+            {{ formatMoney(safeMath.theoreticalRemaining, 'UAH', { decimals: 0 }) }}
+          </strong>
+          із {{ formatMoney(activePeriodLimit, 'UAH', { decimals: 0 }) }}
+        </div>
+
+        <div v-if="dailyStats.todayDailySpentUah > 0" class="text-[11px] text-slate-500 dark:text-zinc-400">
+          Сьогодні витрачено:
+          <strong class="text-slate-700 dark:text-zinc-200">
+            {{ formatMoney(dailyStats.todayDailySpentUah, 'UAH', { decimals: 0 }) }}
+          </strong>
+        </div>
       </div>
     </div>
 
-    <p v-if="aiNotice" class="text-[11px] text-emerald-600 dark:text-emerald-400 font-medium">
+    <p v-if="aiNotice" class="text-[11px] text-emerald-600 dark:text-emerald-400 font-medium leading-snug">
       {{ aiNotice }}
     </p>
 
@@ -302,25 +407,105 @@ async function saveLimits() {
       </NuxtLink>
     </div>
 
-    <!-- Compact Manual Override -->
-    <div v-if="editing" class="pt-3 border-t border-slate-200 dark:border-zinc-800 space-y-2.5">
-      <div class="grid grid-cols-2 gap-2">
-        <div>
-          <label class="block text-[11px] text-slate-500 mb-1">Дохід (₴/міс)</label>
-          <input v-model.number="formIncome" type="number" min="0" step="500" class="input-base py-1.5 text-xs">
-        </div>
-        <div>
-          <label class="block text-[11px] text-slate-500 mb-1">На життя (₴/міс)</label>
-          <input v-model.number="formMonthlyLife" type="number" min="0" step="500" class="input-base py-1.5 text-xs">
-        </div>
-      </div>
+    <!-- Daily Safe-to-Spend Settings Panel -->
+    <div v-if="editing" class="pt-3 border-t border-slate-200 dark:border-zinc-800 space-y-3">
       <div>
-        <label class="block text-[11px] text-slate-500 mb-1">
-          Резерв на свята / позапланові витрати (₴)
-          <span v-if="isDecember && !formHolidayReserve" class="text-emerald-600 dark:text-emerald-400"> · авто +25% у грудні</span>
-        </label>
-        <input v-model.number="formHolidayReserve" type="number" min="0" step="500" placeholder="0 (у грудні авто +25%)" class="input-base py-1.5 text-xs">
+        <div class="flex items-center justify-between mb-1">
+          <label class="block text-[11px] font-medium text-slate-600 dark:text-zinc-300">
+            Ліміт на щоденне життя (₴ / тиждень)
+          </label>
+          <span class="text-[11px] text-slate-400 dark:text-zinc-500 tabular-nums">
+            ≈ {{ formatMoney(formMonthlyPreviewUah, 'UAH', { decimals: 0 }) }} / міс
+          </span>
+        </div>
+        <input
+          v-model.number="formDailyWeeklyLimit"
+          type="number"
+          min="0"
+          step="250"
+          placeholder="5000"
+          class="input-base py-1.5 text-xs"
+        >
       </div>
+
+      <div>
+        <div class="flex items-center justify-between mb-1.5">
+          <label class="block text-[11px] font-medium text-slate-600 dark:text-zinc-300">
+            Категорії щоденного життя ({{ formDailyCategories.length }})
+          </label>
+          <button
+            type="button"
+            class="text-[11px] text-emerald-600 dark:text-emerald-400 hover:underline"
+            @click="resetCategoriesToDefault"
+          >
+            За замовчуванням
+          </button>
+        </div>
+        <div class="flex flex-wrap gap-1.5 max-h-36 overflow-y-auto py-0.5">
+          <button
+            v-for="cat in expenseCategories"
+            :key="cat.id"
+            type="button"
+            class="px-2.5 py-1 rounded-xl text-[11px] font-medium border transition inline-flex items-center gap-1.5"
+            :class="
+              isCategorySelectedInForm(cat.name)
+                ? 'bg-emerald-600 text-white border-emerald-600 shadow-sm'
+                : 'bg-white dark:bg-zinc-900 border-slate-200 dark:border-zinc-700 text-slate-600 dark:text-zinc-400 hover:border-slate-300 dark:hover:border-zinc-600'
+            "
+            @click="toggleCategoryInForm(cat.name)"
+          >
+            <span
+              class="w-1.5 h-1.5 rounded-full shrink-0"
+              :style="{ backgroundColor: isCategorySelectedInForm(cat.name) ? '#ffffff' : cat.color }"
+            />
+            <span>{{ cat.name }}</span>
+          </button>
+        </div>
+      </div>
+
+      <label class="flex items-start justify-between gap-3 px-3 py-2 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/60 cursor-pointer select-none">
+        <div class="min-w-0">
+          <div class="text-xs font-medium text-slate-700 dark:text-zinc-200">
+            Виключати конверти плану та теги
+          </div>
+          <p class="text-[11px] text-slate-400 dark:text-zinc-500 leading-snug">
+            Ігнорувати витрати з прив'язкою до плану або тегом конверта (напр. #подарунки)
+          </p>
+        </div>
+        <input
+          v-model="formExcludePlanned"
+          type="checkbox"
+          class="mt-0.5 rounded border-slate-300 dark:border-zinc-700 text-emerald-600 focus:ring-emerald-500 shrink-0"
+        >
+      </label>
+
+      <details class="text-[11px] text-slate-500 dark:text-zinc-400">
+        <summary class="cursor-pointer hover:text-slate-700 dark:hover:text-zinc-200 select-none">
+          Загальний бюджет місяця та резерв на свята (для Плану й Боргів)
+        </summary>
+        <div class="mt-2 space-y-2">
+          <div class="grid grid-cols-2 gap-2">
+            <div>
+              <label class="block text-[11px] text-slate-500 mb-1">Дохід (₴/міс)</label>
+              <input v-model.number="formIncome" type="number" min="0" step="500" class="input-base py-1.5 text-xs">
+            </div>
+            <div>
+              <label class="block text-[11px] text-slate-500 mb-1">Бюджет місяця (₴)</label>
+              <input v-model.number="formMonthlyLife" type="number" min="0" step="500" class="input-base py-1.5 text-xs">
+            </div>
+          </div>
+          <div>
+            <label class="block text-[11px] text-slate-500 mb-1">
+              Резерв на свята (₴)
+              <span v-if="isDecember && !formHolidayReserve" class="text-emerald-600 dark:text-emerald-400"> · авто +25% у грудні</span>
+            </label>
+            <input v-model.number="formHolidayReserve" type="number" min="0" step="500" placeholder="0 (у грудні авто +25%)" class="input-base py-1.5 text-xs">
+          </div>
+        </div>
+      </details>
+
+      <p v-if="saveError" class="text-xs text-rose-500">{{ saveError }}</p>
+
       <div class="flex justify-end gap-2">
         <button type="button" class="btn-secondary py-1.5 px-3 text-xs" @click="editing = false">
           <X class="w-3.5 h-3.5" /> Скасувати

@@ -30,6 +30,7 @@ const form = reactive({
   to_account_id: '' as string,
   category_id: '' as string,
   planned_expense_id: '' as string,
+  exclude_from_daily: false,
   merchant: '',
   description: '',
   date: toIsoDateOnly(new Date()),
@@ -119,6 +120,7 @@ watch(() => [props.open, props.transaction], () => {
     form.to_account_id = ''
     form.category_id = props.transaction.category_id || ''
     form.planned_expense_id = props.transaction.planned_expense_id || ''
+    form.exclude_from_daily = Boolean(props.transaction.exclude_from_daily)
     form.merchant = props.transaction.merchant || ''
     form.description = props.transaction.description || ''
     form.date = String(props.transaction.occurred_at || '').slice(0, 10) || toIsoDateOnly(new Date())
@@ -136,6 +138,7 @@ watch(() => [props.open, props.transaction], () => {
     form.currency = store.accounts.value[0]?.currency || 'UAH'
     form.category_id = filteredCategories.value[0]?.id || ''
     form.planned_expense_id = ''
+    form.exclude_from_daily = false
   }
 })
 
@@ -152,6 +155,7 @@ watch(() => form.type, () => {
   if (!filteredCategories.value.some(c => c.id === form.category_id)) {
     form.category_id = filteredCategories.value[0]?.id || ''
     form.planned_expense_id = ''
+    form.exclude_from_daily = false
   }
 })
 
@@ -209,6 +213,7 @@ async function submit() {
         description: form.description.trim() || form.merchant.trim() || 'Операція',
         occurred_at: new Date(`${form.date}T12:00:00`).toISOString(),
         planned_expense_id: form.type === 'expense' ? (form.planned_expense_id || null) : null,
+        exclude_from_daily: form.type === 'expense' ? form.exclude_from_daily : false,
       })
     }
     else if (form.type === 'transfer') {
@@ -240,6 +245,7 @@ async function submit() {
         description: form.description.trim() || form.merchant.trim() || 'Ручна операція',
         occurred_at: new Date(`${form.date}T12:00:00`).toISOString(),
         planned_expense_id: form.type === 'expense' ? (form.planned_expense_id || null) : null,
+        exclude_from_daily: form.type === 'expense' ? form.exclude_from_daily : false,
         source: 'manual',
       })
     }
@@ -431,6 +437,20 @@ async function submit() {
               :month="selectedMonthKey"
               label="Прив'язати до пункту плану (конверт)"
             />
+
+            <label
+              v-if="form.type === 'expense'"
+              class="flex items-start gap-2.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/60 cursor-pointer select-none"
+            >
+              <input
+                v-model="form.exclude_from_daily"
+                type="checkbox"
+                class="mt-0.5 rounded border-slate-300 dark:border-zinc-700 text-emerald-600 focus:ring-emerald-500"
+              >
+              <span class="text-xs text-slate-600 dark:text-zinc-300 leading-snug">
+                Не враховувати в денному ліміті <span class="text-slate-400 dark:text-zinc-500">(разова/окрема покупка)</span>
+              </span>
+            </label>
 
             <div>
               <label class="block text-xs text-slate-500 mb-1">Опис</label>
