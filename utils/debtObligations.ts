@@ -13,9 +13,10 @@ export interface MonthlyDebtDeadline {
   amountUah: number
   dueDay: number
   dueDateIso: string
-  dueDateLabel: string // e.g. "до 20 груд.", "до 1 січ."
-  daysUntil: number
-  isUrgent: boolean // unpaid && daysUntil <= 5
+  dueDateLabel: string // e.g. "до 5 груд.", "до 20 груд.", "до 25 груд."
+  daysUntil: number // negative when due day already passed earlier in the current month
+  isPastDue: boolean // unpaid && daysUntil < 0
+  isUrgent: boolean // unpaid && daysUntil >= 0 && daysUntil <= 5
   isPaid: boolean
   ratePct: number
   isZeroInterest: boolean
@@ -112,32 +113,22 @@ export function computeCreditCardMinPayment(params: {
   return Number(Math.min(totalPayoff, standardBankMin).toFixed(2))
 }
 
-function buildUpcomingDueDate(dueDay: number, refDate: Date): { iso: string; label: string; daysUntil: number } {
+/**
+ * Computes the due date strictly within `refDate`'s calendar month so every item in
+ * a monthly schedule (e.g. December `2026-12`) stays tied to that exact month's cycle
+ * and paid checkbox — never silently jumping to next month (January) while keyed to December.
+ */
+function buildMonthDueDate(dueDay: number, refDate: Date): { iso: string; label: string; daysUntil: number } {
   const year = refDate.getFullYear()
   const month = refDate.getMonth()
   const todayDay = refDate.getDate()
   const clampedDay = Math.max(1, Math.min(31, Math.round(dueDay || 25)))
+  const lastDayOfMonth = new Date(year, month + 1, 0).getDate()
+  const actualDay = Math.min(clampedDay, lastDayOfMonth)
 
-  let targetYear = year
-  let targetMonth = month
-  if (clampedDay < todayDay) {
-    // Passed earlier this month -> next upcoming cycle is next month (e.g. "до 1 січ.")
-    targetMonth = month + 1
-    if (targetMonth > 11) {
-      targetMonth = 0
-      targetYear += 1
-    }
-  }
-
-  const lastDayOfTarget = new Date(targetYear, targetMonth + 1, 0).getDate()
-  const actualDay = Math.min(clampedDay, lastDayOfTarget)
-
-  const todayStart = new Date(year, month, todayDay)
-  const targetDate = new Date(targetYear, targetMonth, actualDay)
-  const daysUntil = Math.max(0, Math.round((targetDate.getTime() - todayStart.getTime()) / (24 * 60 * 60 * 1000)))
-
-  const iso = `${targetYear}-${String(targetMonth + 1).padStart(2, '0')}-${String(actualDay).padStart(2, '0')}`
-  const label = `до ${actualDay} ${UK_MONTHS_GENITIVE[targetMonth]}`
+  const daysUntil = actualDay - todayDay
+  const iso = `${year}-${String(month + 1).padStart(2, '0')}-${String(actualDay).padStart(2, '0')}`
+  const label = `до ${actualDay} ${UK_MONTHS_GENITIVE[month]}`
 
   return { iso, label, daysUntil }
 }
@@ -199,7 +190,7 @@ export function computeDebtObligations(params: {
 
     const minPaymentUah = Math.round(toUah(minPaymentNative, acc.currency))
     monthlyCreditMinPaymentUah += minPaymentUah
-    const due = buildUpcomingDueDate(dueDay, refDate)
+    const due = buildMonthDueDate(dueDay, refDate)
     const key = `cc:${acc.id}`
     const isPaid = Boolean(paidKeys?.has(key))
 
@@ -216,7 +207,8 @@ export function computeDebtObligations(params: {
       dueDateIso: due.iso,
       dueDateLabel: due.label,
       daysUntil: due.daysUntil,
-      isUrgent: !isPaid && due.daysUntil <= 5,
+      isPastDue: !isPaid && due.daysUntil < 0,
+      isUrgent: !isPaid && due.daysUntil >= 0 && due.daysUntil <= 5,
       isPaid,
       ratePct,
       isZeroInterest: inGrace || ratePct === 0,
@@ -238,7 +230,7 @@ export function computeDebtObligations(params: {
 
     const feePct = Math.max(0, Number(inst.monthly_fee_pct) || 0)
     const dueDay = Number(inst.payment_day) || 1
-    const due = buildUpcomingDueDate(dueDay, refDate)
+    const due = buildMonthDueDate(dueDay, refDate)
     const key = `inst:${inst.id}`
     const isPaid = Boolean(paidKeys?.has(key))
 
@@ -255,7 +247,8 @@ export function computeDebtObligations(params: {
       dueDateIso: due.iso,
       dueDateLabel: due.label,
       daysUntil: due.daysUntil,
-      isUrgent: !isPaid && due.daysUntil <= 5,
+      isPastDue: !isPaid && due.daysUntil < 0,
+      isUrgent: !isPaid && due.daysUntil >= 0 && due.daysUntil <= 5,
       isPaid,
       ratePct: feePct,
       isZeroInterest: feePct === 0,
@@ -270,7 +263,7 @@ export function computeDebtObligations(params: {
     if (amountNative <= 0) continue
 
     const dueDay = Number(bill.due_day) || 1
-    const due = buildUpcomingDueDate(dueDay, refDate)
+    const due = buildMonthDueDate(dueDay, refDate)
     const key = `bill:${bill.id}`
     const isPaid = Boolean(paidKeys?.has(key))
 
@@ -287,7 +280,8 @@ export function computeDebtObligations(params: {
       dueDateIso: due.iso,
       dueDateLabel: due.label,
       daysUntil: due.daysUntil,
-      isUrgent: !isPaid && due.daysUntil <= 5,
+      isPastDue: !isPaid && due.daysUntil < 0,
+      isUrgent: !isPaid && due.daysUntil >= 0 && due.daysUntil <= 5,
       isPaid,
       ratePct: 0,
       isZeroInterest: true,
@@ -305,7 +299,7 @@ export function computeDebtObligations(params: {
     const fullUah = Math.round(toUah(amountNative, plan.currency))
     const hasEnvelopeRemaining = plannedRemainingUahById?.has(plan.id) ?? false
     const remainingUah = hasEnvelopeRemaining ? Math.max(0, Math.round(plannedRemainingUahById!.get(plan.id)!)) : fullUah
-    const due = buildUpcomingDueDate(lastDayOfCurrentMonth, refDate)
+    const due = buildMonthDueDate(lastDayOfCurrentMonth, refDate)
     const isEffectivelyPaid = Boolean(plan.is_paid) || (hasEnvelopeRemaining && remainingUah <= 0)
     const effectiveUah = isEffectivelyPaid ? fullUah : remainingUah
     const effectiveNative = isEffectivelyPaid || fullUah <= 0
@@ -327,7 +321,8 @@ export function computeDebtObligations(params: {
       dueDateIso: due.iso,
       dueDateLabel: due.label,
       daysUntil: due.daysUntil,
-      isUrgent: !isEffectivelyPaid && due.daysUntil <= 5,
+      isPastDue: !isEffectivelyPaid && due.daysUntil < 0,
+      isUrgent: !isEffectivelyPaid && due.daysUntil >= 0 && due.daysUntil <= 5,
       isPaid: isEffectivelyPaid,
       ratePct: 0,
       isZeroInterest: true,
@@ -336,10 +331,10 @@ export function computeDebtObligations(params: {
     })
   }
 
-  // Sort chronologically by deadline date (then unpaid first, then highest amount)
+  // Sort: unpaid items first chronologically, then already-paid items chronologically
   deadlines.sort((a, b) =>
-    a.dueDateIso.localeCompare(b.dueDateIso)
-    || (a.isPaid === b.isPaid ? 0 : a.isPaid ? 1 : -1)
+    (a.isPaid === b.isPaid ? 0 : a.isPaid ? 1 : -1)
+    || a.dueDateIso.localeCompare(b.dueDateIso)
     || (b.amountUah - a.amountUah),
   )
 

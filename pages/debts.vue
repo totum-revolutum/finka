@@ -557,7 +557,7 @@ async function generateAiDebtPlan() {
                 :class="
                   item.isPaid
                     ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                    : item.isUrgent && item.daysUntil <= 2
+                    : item.isPastDue || (item.isUrgent && item.daysUntil <= 2)
                       ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-300/60 dark:border-rose-800/60'
                       : item.isUrgent
                         ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-300/60 dark:border-amber-800/60'
@@ -565,7 +565,10 @@ async function generateAiDebtPlan() {
                 "
               >
                 {{ item.dueDateLabel }}
-                <template v-if="item.isUrgent">
+                <template v-if="item.isPastDue">
+                  · минув
+                </template>
+                <template v-else-if="item.isUrgent">
                   · {{ item.daysUntil === 0 ? 'сьогодні' : `${item.daysUntil} дн.` }}
                 </template>
               </span>
@@ -583,7 +586,10 @@ async function generateAiDebtPlan() {
                   </span>
                 </div>
                 <div v-if="item.isPaid" class="text-[10px] text-emerald-600 dark:text-emerald-400">
-                  Оплачено цього місяця
+                  Оплачено в {{ currentMonthLocative }}
+                </div>
+                <div v-else-if="item.isPastDue" class="text-[10px] text-slate-400">
+                  Дата в {{ currentMonthLocative }} минула — відміть галочкою, якщо вже оплачено
                 </div>
               </div>
             </div>

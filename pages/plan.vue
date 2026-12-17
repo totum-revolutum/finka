@@ -31,7 +31,10 @@ const { toUah, txToUah } = useRates()
 const { askFromAnywhere } = useAiChat()
 const { getPaidSet, isKeyPaid, toggleKeyPaid } = useMonthlyPaidKeys()
 
-const selectedMonth = ref<string>(new Date().toISOString().slice(0, 7))
+const initialNow = new Date()
+const selectedMonth = ref<string>(
+  `${initialNow.getFullYear()}-${String(initialNow.getMonth() + 1).padStart(2, '0')}`,
+)
 const expenseModalOpen = ref(false)
 const editingExpense = ref<PlannedExpense | null>(null)
 const defaultPriority = ref<PlannedPriority>('very_important')
