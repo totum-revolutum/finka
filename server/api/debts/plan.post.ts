@@ -27,6 +27,7 @@ export default defineEventHandler(async (event): Promise<DebtPayoffPlan> => {
   const foodPart = snap.livingExpensesUah
   const holidayAndTreatsPart = snap.holidayReserveUah
   const maxDebtPayment = snap.maxAllowedDebtPaymentUah
+  const daysInMonth = Math.max(28, snap.daysInCurrentMonth || 30)
 
   const unpaidDeadlines = snap.monthlyDeadlines.filter(d => !d.isPaid)
   const paidDeadlines = snap.monthlyDeadlines.filter(d => d.isPaid)
@@ -58,7 +59,7 @@ export default defineEventHandler(async (event): Promise<DebtPayoffPlan> => {
     maxAllowedDebtPaymentUah: maxDebtPayment,
   }
 
-  // Persist protected life & holiday budget + realistic extra debt payment into Safe-to-Spend
+  // Persist ONLY the clean base monthly living budget (NEVER base + holidayReserve, which caused ×1.25 compounding!)
   const persistToSafeToSpend = async (plan: DebtPayoffPlan): Promise<DebtPayoffPlan> => {
     const clampedDebtBudget = Math.min(
       maxDebtPayment,
@@ -66,15 +67,18 @@ export default defineEventHandler(async (event): Promise<DebtPayoffPlan> => {
     )
     const extraDebt = Math.max(0, clampedDebtBudget - snap.mandatoryRemainingThisMonthUah)
 
-    const safeMonthlyLife = Math.max(protectedLifeTotal, Math.round(plan.recommendedLifeBudget.totalMonthlyUah))
-    const safeWeeklyLife = Math.round(safeMonthlyLife / 4.33)
+    // Strictly idempotent: persist the clean base monthly living budget (`foodPart = snap.livingExpensesUah`),
+    // never adding holidayReserveUah into monthly_budget_uah.
+    const safeBaseMonthlyLife = Math.max(1000, Math.round(foodPart))
+    const safeWeeklyLife = Math.round((safeBaseMonthlyLife / daysInMonth) * 7)
+    const totalProtectedMonthly = safeBaseMonthlyLife + holidayAndTreatsPart
 
     await client
       .from('user_settings')
       .upsert(
         {
           user_id: userId,
-          monthly_budget_uah: safeMonthlyLife,
+          monthly_budget_uah: safeBaseMonthlyLife,
           weekly_budget_uah: safeWeeklyLife,
           extra_debt_payment_uah: extraDebt,
         },
@@ -89,10 +93,10 @@ export default defineEventHandler(async (event): Promise<DebtPayoffPlan> => {
       snapshot: snapshotPayload,
       recommendedMonthlyDebtBudgetUah: clampedDebtBudget,
       recommendedLifeBudget: {
-        foodAndEssentialsUah: foodPart,
-        personalAndTreatsUah: Math.max(holidayAndTreatsPart, safeMonthlyLife - foodPart),
-        totalMonthlyUah: safeMonthlyLife,
-        dailySafeToSpendUah: Math.round(safeMonthlyLife / 30),
+        foodAndEssentialsUah: safeBaseMonthlyLife,
+        personalAndTreatsUah: holidayAndTreatsPart,
+        totalMonthlyUah: totalProtectedMonthly,
+        dailySafeToSpendUah: Math.round(safeBaseMonthlyLife / daysInMonth),
       },
     }
   }
@@ -173,7 +177,7 @@ export default defineEventHandler(async (event): Promise<DebtPayoffPlan> => {
         foodAndEssentialsUah: foodPart,
         personalAndTreatsUah: holidayAndTreatsPart,
         totalMonthlyUah: protectedLifeTotal,
-        dailySafeToSpendUah: Math.round(protectedLifeTotal / 30),
+        dailySafeToSpendUah: Math.round(foodPart / daysInMonth),
       },
       thisMonthActions: actions.slice(0, 4),
       interestReductionTips: tips.slice(0, 2),
@@ -271,7 +275,7 @@ ${wrapExternalData(JSON.stringify({
         foodAndEssentialsUah: foodPart,
         personalAndTreatsUah: holidayAndTreatsPart,
         totalMonthlyUah: protectedLifeTotal,
-        dailySafeToSpendUah: Math.round(protectedLifeTotal / 30),
+        dailySafeToSpendUah: Math.round(foodPart / daysInMonth),
       },
       thisMonthActions: Array.isArray(parsed.thisMonthActions) ? parsed.thisMonthActions.slice(0, 4) : [],
       interestReductionTips: Array.isArray(parsed.interestReductionTips) ? parsed.interestReductionTips.slice(0, 2) : [],

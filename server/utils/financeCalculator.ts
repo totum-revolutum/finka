@@ -9,7 +9,7 @@ import {
 } from '~/utils/dailyBudget'
 import { computeCreditCardMinPayment, computeDebtObligations, type MonthlyDebtDeadline } from '~/utils/debtObligations'
 import { buildDebtItems, compareDebtStrategies } from '~/utils/debtSimulator'
-import { computeIncomeWindowMath, computeSafeToSpendMath, type SafeToSpendResult, type WindowObligationItem } from '~/utils/financeWindow'
+import { computeIncomeWindowMath, computeSafeToSpendMath, resolveMonthlyLivingBudget, type SafeToSpendResult, type WindowObligationItem } from '~/utils/financeWindow'
 import { getDaysRemainingInWeekInclusive, getMonthRange, getWeekRange } from '~/utils/format'
 import { sanitizeShortLabel } from '~/utils/piiMasker'
 import { computePlannedEnvelopesMap } from '~/utils/plannedEnvelopes'
@@ -193,7 +193,7 @@ export async function calculateFinanceSnapshot(
     client.from('categories').select('id, name, type').eq('user_id', userId),
     client.from('user_settings').select('*').eq('user_id', userId).maybeSingle(),
     client.from('planned_expenses').select('*').eq('user_id', userId).in('month', [prevMonthKey, currentMonthKey]),
-    client.from('planned_incomes').select('*').eq('user_id', userId).eq('is_received', false).gte('expected_date', monthStartIso).lte('expected_date', monthEndIso).order('expected_date', { ascending: true }),
+    client.from('planned_incomes').select('*').eq('user_id', userId).gte('expected_date', monthStartIso).lte('expected_date', monthEndIso).order('expected_date', { ascending: true }),
     client.from('wishlist_items').select('*').eq('user_id', userId).neq('status', 'purchased'),
     getLiveExchangeRates(),
   ])
@@ -271,31 +271,46 @@ export async function calculateFinanceSnapshot(
     bills.reduce((s, b) => s + toUah(Number(b.amount || 0), b.currency), 0),
   )
 
-  const configuredMonthlyBudget = Math.round(Number(settings?.monthly_budget_uah || 0))
-  const configuredWeeklyBudget = Math.round(Number(settings?.weekly_budget_uah || 0))
-  let livingExpensesUah = configuredMonthlyBudget > 0
-    ? configuredMonthlyBudget
-    : Math.max(avgMonthlyEssentialFromHistory, 15000)
-  const weeklyLivingBudget = configuredWeeklyBudget > 0
-    ? configuredWeeklyBudget
-    : Math.round(livingExpensesUah / 4.33)
-
-  const customHolidayReserve = Math.max(0, Number(settings?.holiday_reserve_uah || 0))
-  const isDecember = now.getMonth() === 11
-  const isDecemberAutoReserve = customHolidayReserve === 0 && isDecember
-  const holidayReserveUah = customHolidayReserve > 0
-    ? Math.round(customHolidayReserve)
-    : isDecember
-      ? Math.round(livingExpensesUah * 0.25)
-      : 0
-
-  const monthlyLivingBudget = livingExpensesUah + holidayReserveUah
-
-  // 3. Unified Debt, Planned Expense Envelopes & Mandatory Obligations
   const recentPlannedExpenses = (!planRes.error ? (planRes.data || []) : []) as PlannedExpense[]
   const allMonthPlanned = recentPlannedExpenses.filter(p => p.month === currentMonthKey)
   const unpaidPlanned = allMonthPlanned.filter(p => !p.is_paid)
   const activeWishlist = (!wishRes.error ? (wishRes.data || []) : []) as WishlistItem[]
+
+  const allMonthIncomes = (!incRes.error ? (incRes.data || []) : []) as PlannedIncome[]
+  const totalMonthGuaranteedIncomeUah = Math.round(
+    allMonthIncomes
+      .filter(i => i.certainty === 'guaranteed')
+      .reduce((s, i) => s + toUah(Number(i.amount || 0), i.currency), 0),
+  )
+  const configuredExpectedIncome = Math.round(Number(settings?.expected_monthly_income_uah || 0))
+  const monthlyIncomeBaselineUah = configuredExpectedIncome > 0
+    ? configuredExpectedIncome
+    : totalMonthGuaranteedIncomeUah > 0
+      ? totalMonthGuaranteedIncomeUah
+      : Math.round(actualIncome30d)
+
+  const resolvedLiving = resolveMonthlyLivingBudget({
+    monthlyBudgetUah: settings?.monthly_budget_uah,
+    dailyWeeklyLimitUah: settings?.daily_weekly_limit,
+    holidayReserveUah: settings?.holiday_reserve_uah,
+    expectedMonthlyIncomeUah: monthlyIncomeBaselineUah,
+    avgMonthlyEssentialUah: avgMonthlyEssentialFromHistory,
+    monthPlannedExpenses: allMonthPlanned,
+    monthIndex0: now.getMonth(),
+    daysInMonth: monthRange.daysInMonth,
+  })
+
+  const livingExpensesUah = resolvedLiving.baseLivingUah
+  const configuredWeeklyBudget = Math.round(Number(settings?.weekly_budget_uah || 0))
+  const weeklyLivingBudget = !resolvedLiving.wasSanitizedFromCorrupted && configuredWeeklyBudget > 0
+    ? configuredWeeklyBudget
+    : Math.round((livingExpensesUah / monthRange.daysInMonth) * 7)
+
+  const isDecemberAutoReserve = resolvedLiving.isDecemberAutoReserve
+  const holidayReserveUah = resolvedLiving.holidayReserveUah
+  const monthlyLivingBudget = resolvedLiving.totalMonthlyLivingUah
+
+  // 3. Unified Debt, Planned Expense Envelopes & Mandatory Obligations
 
   const envelopeMap = computePlannedEnvelopesMap({
     plannedExpenses: allMonthPlanned,
@@ -390,7 +405,7 @@ export async function calculateFinanceSnapshot(
   }))
 
   // 4. Planned Incomes & Nearest Guaranteed Income
-  const unreceivedIncomes = (!incRes.error ? (incRes.data || []) : []) as PlannedIncome[]
+  const unreceivedIncomes = allMonthIncomes.filter(i => !i.is_received)
   const plannedIncomes = unreceivedIncomes.map(inc => ({
     title: inc.title,
     amountUah: Math.round(toUah(Number(inc.amount || 0), inc.currency)),

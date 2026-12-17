@@ -214,3 +214,101 @@ export function computeSafeToSpendMath(input: SafeToSpendInput): SafeToSpendResu
     nextIncome: input.nextIncome,
   }
 }
+
+const HOLIDAY_PLAN_KEYWORDS = ['нг', 'новий рік', 'різдво', 'подарун', 'свят', 'new year', 'gift', 'holiday']
+
+export function hasHolidayPlannedExpense(
+  plannedExpenses: Array<{ title?: string; linked_tag?: string | null }>,
+): boolean {
+  return plannedExpenses.some((p) => {
+    const text = `${p.title || ''} ${p.linked_tag || ''}`.toLowerCase()
+    return HOLIDAY_PLAN_KEYWORDS.some(k => text.includes(k))
+  })
+}
+
+export interface MonthlyLivingBudgetResult {
+  baseLivingUah: number
+  holidayReserveUah: number
+  totalMonthlyLivingUah: number
+  isDecemberAutoReserve: boolean
+  wasSanitizedFromCorrupted: boolean
+}
+
+/**
+ * Single Source of Truth for resolving the monthly living budget + optional holiday reserve.
+ * Protects against the legacy ×1.25 December compounding defect where `monthly_budget_uah`
+ * could be inflated far above realistic income or `daily_weekly_limit`.
+ * Also avoids silently adding an extra +25% December holiday reserve when the user already
+ * has an explicit holiday plan/envelope (e.g. «нг», «подарунки»).
+ */
+export function resolveMonthlyLivingBudget(params: {
+  monthlyBudgetUah?: number | null
+  dailyWeeklyLimitUah?: number | null
+  holidayReserveUah?: number | null
+  expectedMonthlyIncomeUah?: number | null
+  avgMonthlyEssentialUah?: number | null
+  monthPlannedExpenses?: Array<{ title?: string; linked_tag?: string | null }>
+  monthIndex0?: number
+  daysInMonth?: number
+}): MonthlyLivingBudgetResult {
+  const days = Math.max(28, Math.min(31, Math.round(params.daysInMonth || 30)))
+  const rawMonthly = Math.max(0, Math.round(Number(params.monthlyBudgetUah) || 0))
+  const rawDailyWeekly = Math.max(0, Math.round(Number(params.dailyWeeklyLimitUah) || 0))
+  const dailyMonthEquiv = rawDailyWeekly > 0 ? Math.round((rawDailyWeekly / 7) * days) : 0
+  const incomeBaseline = Math.max(0, Math.round(Number(params.expectedMonthlyIncomeUah) || 0))
+  const avgHistory = Math.max(0, Math.round(Number(params.avgMonthlyEssentialUah) || 0))
+
+  // Detect corrupted / runaway monthly_budget_uah (e.g. 165 218 UAH from the old ×1.25 loop):
+  // - exceeds 100% of monthly income baseline, OR
+  // - exceeds 2.2x the user's explicit daily_weekly_limit monthly equivalent, OR
+  // - when no income/daily limit is set, exceeds 3x actual historical essential spending (and > 60 000 UAH)
+  const exceedsIncome = incomeBaseline > 0 && rawMonthly > incomeBaseline
+  const exceedsDailyWayTooMuch = dailyMonthEquiv > 0 && rawMonthly > Math.round(dailyMonthEquiv * 2.2)
+  const exceedsHistoryWayTooMuch = incomeBaseline === 0 && dailyMonthEquiv === 0 && avgHistory > 0 && rawMonthly > Math.max(60000, avgHistory * 3)
+  const wasSanitizedFromCorrupted = rawMonthly > 0 && (exceedsIncome || exceedsDailyWayTooMuch || exceedsHistoryWayTooMuch)
+
+  let baseLivingUah: number
+  if (wasSanitizedFromCorrupted) {
+    if (dailyMonthEquiv > 0) {
+      baseLivingUah = incomeBaseline > 0 ? Math.min(incomeBaseline, dailyMonthEquiv) : dailyMonthEquiv
+    }
+    else if (avgHistory > 0) {
+      baseLivingUah = incomeBaseline > 0
+        ? Math.min(Math.round(incomeBaseline * 0.65), Math.max(15000, avgHistory))
+        : Math.max(15000, avgHistory)
+    }
+    else if (incomeBaseline > 0) {
+      baseLivingUah = Math.max(15000, Math.round(incomeBaseline * 0.5))
+    }
+    else {
+      baseLivingUah = 25000
+    }
+  }
+  else if (rawMonthly > 0) {
+    baseLivingUah = rawMonthly
+  }
+  else if (dailyMonthEquiv > 0) {
+    baseLivingUah = dailyMonthEquiv
+  }
+  else {
+    baseLivingUah = Math.max(15000, avgHistory)
+  }
+
+  const customHoliday = Math.max(0, Math.round(Number(params.holidayReserveUah) || 0))
+  const isDecember = (params.monthIndex0 ?? new Date().getMonth()) === 11
+  const hasExplicitHolidayPlan = hasHolidayPlannedExpense(params.monthPlannedExpenses || [])
+  const isDecemberAutoReserve = customHoliday === 0 && isDecember && !hasExplicitHolidayPlan
+  const holidayReserveUah = customHoliday > 0
+    ? customHoliday
+    : isDecemberAutoReserve
+      ? Math.round(baseLivingUah * 0.25)
+      : 0
+
+  return {
+    baseLivingUah,
+    holidayReserveUah,
+    totalMonthlyLivingUah: baseLivingUah + holidayReserveUah,
+    isDecemberAutoReserve,
+    wasSanitizedFromCorrupted,
+  }
+}

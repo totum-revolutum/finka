@@ -19,7 +19,7 @@ import {
 } from 'lucide-vue-next'
 import type { PlannedExpense, PlannedIncome, PlannedPriority, RecurringBill } from '~/types/finance'
 import { computeDebtObligations } from '~/utils/debtObligations'
-import { computeIncomeWindowMath } from '~/utils/financeWindow'
+import { computeIncomeWindowMath, resolveMonthlyLivingBudget } from '~/utils/financeWindow'
 import { formatDateUk, formatMoney } from '~/utils/format'
 import { computePlannedEnvelopesMap, type PlannedEnvelopeProgress } from '~/utils/plannedEnvelopes'
 import { PLANNED_PRIORITIES } from '~/utils/priorities'
@@ -196,14 +196,28 @@ const ownCashUah = computed(() =>
   Math.round(store.accounts.value.reduce((s, a) => s + toUah(Math.max(0, a.balance), a.currency), 0)),
 )
 
-const baseLivingUah = computed(() => Number(store.settings.value.monthly_budget_uah || 15000))
-
-const holidayReserveUah = computed(() => {
-  const custom = Math.max(0, Number(store.settings.value.holiday_reserve_uah || 0))
-  if (custom > 0) return Math.round(custom)
-  const monthNum = Number(selectedMonth.value.slice(5, 7))
-  return monthNum === 12 ? Math.round(baseLivingUah.value * 0.25) : 0
+const resolvedLiving = computed(() => {
+  const [y, m] = selectedMonth.value.split('-').map(Number)
+  const daysInMonth = new Date(y, m, 0).getDate()
+  const monthGuaranteedTotal = Math.round(
+    monthIncomes.value
+      .filter(i => i.certainty === 'guaranteed')
+      .reduce((s, i) => s + toUah(i.amount, i.currency), 0),
+  )
+  const incomeBaseline = Number(store.settings.value.expected_monthly_income_uah || 0) || monthGuaranteedTotal
+  return resolveMonthlyLivingBudget({
+    monthlyBudgetUah: store.settings.value.monthly_budget_uah,
+    dailyWeeklyLimitUah: store.settings.value.daily_weekly_limit,
+    holidayReserveUah: store.settings.value.holiday_reserve_uah,
+    expectedMonthlyIncomeUah: incomeBaseline,
+    monthPlannedExpenses: monthItems.value,
+    monthIndex0: m - 1,
+    daysInMonth,
+  })
 })
+
+const baseLivingUah = computed(() => resolvedLiving.value.baseLivingUah)
+const holidayReserveUah = computed(() => resolvedLiving.value.holidayReserveUah)
 
 const selectedMonthRefDate = computed(() => {
   const now = new Date()

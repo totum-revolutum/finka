@@ -13,7 +13,7 @@ import {
 } from 'lucide-vue-next'
 import type { DebtPayoffPlan, Installment, RecurringBill } from '~/types/finance'
 import { computeDebtObligations, getMonthLocativeUk, type MonthlyDebtDeadline } from '~/utils/debtObligations'
-import { computeIncomeWindowMath } from '~/utils/financeWindow'
+import { computeIncomeWindowMath, resolveMonthlyLivingBudget } from '~/utils/financeWindow'
 import { formatDateUk, formatMoney, formatNumbersInText } from '~/utils/format'
 import { computePlannedEnvelopesMap } from '~/utils/plannedEnvelopes'
 
@@ -116,11 +116,25 @@ const liveFunnel = computed(() => {
     store.accounts.value.reduce((s, a) => s + toUah(Math.max(0, Number(a.balance) || 0), a.currency), 0),
   )
 
-  const baseLife = Math.round(Number(store.settings.value.monthly_budget_uah || 15000))
-  const customHoliday = Math.max(0, Number(store.settings.value.holiday_reserve_uah || 0))
-  const isDecember = nowDate.getMonth() === 11
-  const holidayReserve = customHoliday > 0 ? Math.round(customHoliday) : (isDecember ? Math.round(baseLife * 0.25) : 0)
-  const protectedLifeAndHoliday = baseLife + holidayReserve
+  const monthPlannedExpenses = store.plannedExpenses.value.filter(p => p.month === currentMonthKey)
+  const monthGuaranteedIncomeTotal = Math.round(
+    store.plannedIncomes.value
+      .filter(i => i.certainty === 'guaranteed' && i.expected_date.startsWith(currentMonthKey))
+      .reduce((s, i) => s + toUah(i.amount, i.currency), 0),
+  )
+  const incomeBaseline = Number(store.settings.value.expected_monthly_income_uah || 0) || monthGuaranteedIncomeTotal
+  const daysInMonth = new Date(nowDate.getFullYear(), nowDate.getMonth() + 1, 0).getDate()
+
+  const living = resolveMonthlyLivingBudget({
+    monthlyBudgetUah: store.settings.value.monthly_budget_uah,
+    dailyWeeklyLimitUah: store.settings.value.daily_weekly_limit,
+    holidayReserveUah: store.settings.value.holiday_reserve_uah,
+    expectedMonthlyIncomeUah: incomeBaseline,
+    monthPlannedExpenses,
+    monthIndex0: nowDate.getMonth(),
+    daysInMonth,
+  })
+  const protectedLifeAndHoliday = living.totalMonthlyLivingUah
 
   const todayIso = `${currentMonthKey}-${String(nowDate.getDate()).padStart(2, '0')}`
   const guaranteedIncomes = store.plannedIncomes.value

@@ -13,7 +13,7 @@ import {
 } from 'lucide-vue-next'
 import type { Account } from '~/types/finance'
 import { computeDebtObligations } from '~/utils/debtObligations'
-import { computeIncomeWindowMath } from '~/utils/financeWindow'
+import { computeIncomeWindowMath, resolveMonthlyLivingBudget } from '~/utils/financeWindow'
 import { formatDateUk, formatMoney, getMonthRange, getWeekRange } from '~/utils/format'
 import { computePlannedEnvelopesMap } from '~/utils/plannedEnvelopes'
 
@@ -175,10 +175,22 @@ const nextGuaranteedIncome = computed(() => {
 })
 
 const incomeWindow = computed(() => {
-  const baseLife = Math.round(Number(store.settings.value.monthly_budget_uah || 15000))
-  const customHoliday = Math.max(0, Number(store.settings.value.holiday_reserve_uah || 0))
-  const isDecember = nowDate.getMonth() === 11
-  const holidayReserve = customHoliday > 0 ? Math.round(customHoliday) : (isDecember ? Math.round(baseLife * 0.25) : 0)
+  const monthGuaranteedTotal = Math.round(
+    store.plannedIncomes.value
+      .filter(i => i.certainty === 'guaranteed' && i.expected_date.startsWith(currentMonthKey))
+      .reduce((s, i) => s + toUah(i.amount, i.currency), 0),
+  )
+  const incomeBaseline = Number(store.settings.value.expected_monthly_income_uah || 0) || monthGuaranteedTotal
+  const daysInMonth = new Date(nowDate.getFullYear(), nowDate.getMonth() + 1, 0).getDate()
+  const living = resolveMonthlyLivingBudget({
+    monthlyBudgetUah: store.settings.value.monthly_budget_uah,
+    dailyWeeklyLimitUah: store.settings.value.daily_weekly_limit,
+    holidayReserveUah: store.settings.value.holiday_reserve_uah,
+    expectedMonthlyIncomeUah: incomeBaseline,
+    monthPlannedExpenses: currentMonthPlannedExpenses.value,
+    monthIndex0: nowDate.getMonth(),
+    daysInMonth,
+  })
 
   const unpaidNonCritical = Math.round(
     currentMonthPlannedExpenses.value
@@ -188,7 +200,7 @@ const incomeWindow = computed(() => {
 
   return computeIncomeWindowMath({
     currentOwnCash: globalOwnCashUah.value,
-    monthlyLivingBudget: baseLife + holidayReserve,
+    monthlyLivingBudget: living.totalMonthlyLivingUah,
     nextIncome: nextGuaranteedIncome.value,
     upcomingGuaranteedIncomeUah: Math.round(
       upcomingGuaranteedIncomes.value.reduce((s, i) => s + toUah(i.amount, i.currency), 0),
