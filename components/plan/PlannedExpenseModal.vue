@@ -31,9 +31,17 @@ const form = reactive({
   dueDay: 5,
 })
 
-const availableTags = computed(() =>
-  collectAvailableEnvelopeTags(store.categories.value, store.transactions.value),
-)
+const PRESET_PLAN_TAGS = ['Здоров\'я', 'Собаки', 'Побут', 'Подарунки', 'Авто', 'Разове']
+
+const availableTags = computed(() => {
+  const dynamic = collectAvailableEnvelopeTags(store.categories.value, store.transactions.value)
+  const seen = new Map<string, string>()
+  for (const t of [...PRESET_PLAN_TAGS, ...dynamic]) {
+    const key = t.trim().toLowerCase()
+    if (key && !seen.has(key)) seen.set(key, t)
+  }
+  return Array.from(seen.values())
+})
 
 watch(
   () => [props.open, props.item, props.defaultPriority],
@@ -184,13 +192,13 @@ async function handleSubmit() {
           <div v-if="!form.repeatMonthly" class="space-y-1.5">
             <label class="flex items-center gap-1.5 text-xs text-slate-500">
               <Tag class="w-3.5 h-3.5 text-violet-500" />
-              <span>Авто-підтягування за тегом (конверт)</span>
+              <span>Тег / бейдж та авто-підтягування (конверт)</span>
             </label>
             <input
               v-model="form.linked_tag"
               type="text"
               list="finka-envelope-tags-datalist"
-              placeholder="Напр. Подарунки, Авто, Здоров'я..."
+              placeholder="Напр. Здоров'я, Собаки, Побут, Разове..."
               class="input-base"
             >
             <datalist id="finka-envelope-tags-datalist">
@@ -198,7 +206,7 @@ async function handleSubmit() {
             </datalist>
             <div v-if="availableTags.length > 0" class="flex flex-wrap gap-1 pt-0.5">
               <button
-                v-for="tag in availableTags.slice(0, 10)"
+                v-for="tag in availableTags.slice(0, 12)"
                 :key="tag"
                 type="button"
                 class="px-2 py-0.5 rounded-lg text-[10px] font-medium border transition"
@@ -213,7 +221,7 @@ async function handleSubmit() {
               </button>
             </div>
             <p class="text-[11px] text-slate-400 leading-snug">
-              Витрати цього місяця з такою категорією або #тегом автоматично зменшуватимуть залишок конверта (без подвійного списання).
+              Відображається коротким бейджем у рядку плану, а витрати з такою категорією або #тегом автоматично зараховуються в конверт.
             </p>
           </div>
 

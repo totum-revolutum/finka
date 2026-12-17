@@ -57,6 +57,8 @@ export function useFinanceStore() {
   const initialized = useState<boolean>('finka-store-initialized', () => false)
   const loading = useState<boolean>('finka-store-loading', () => false)
   const error = useState<string | null>('finka-store-error', () => null)
+  const rolloverCount = useState<number>('finka-plan-rollover-count', () => 0)
+  const rolloverCheckedMonth = useState<string>('finka-plan-rollover-checked', () => '')
 
   const runtimeConfig = useRuntimeConfig()
   const isDemoPreview = computed(() => Boolean(runtimeConfig.public.isDemoPreview))
@@ -240,6 +242,16 @@ export function useFinanceStore() {
             price: Number(w.price || 0),
           }))
         : []
+
+      // Automatically roll over unfinished (unpaid) planned expenses from earlier months into current month
+      const nowMonthKey = new Date().toISOString().slice(0, 7)
+      if (rolloverCheckedMonth.value !== nowMonthKey) {
+        rolloverCheckedMonth.value = nowMonthKey
+        const moved = await rolloverPastPlannedExpensesToMonth(nowMonthKey)
+        if (moved > 0) {
+          rolloverCount.value = moved
+        }
+      }
 
       initialized.value = true
     }
@@ -1603,9 +1615,24 @@ export function useFinanceStore() {
       if (err) throw err
     }
     item.is_paid = nextPaid
+
+    // Two-way sync with linked wishlist item
+    if (item.wishlist_item_id) {
+      const wish = wishlistItems.value.find(w => w.id === item.wishlist_item_id)
+      if (wish) {
+        const nextWishStatus: WishlistItem['status'] = nextPaid ? 'purchased' : 'planned'
+        if (wish.status !== nextWishStatus) {
+          if (!isDemoPreview.value) {
+            await supabase.from('wishlist_items').update({ status: nextWishStatus }).eq('id', wish.id)
+          }
+          wish.status = nextWishStatus
+        }
+      }
+    }
   }
 
   async function deletePlannedExpense(id: string) {
+    const existing = plannedExpenses.value.find(p => p.id === id)
     if (!isDemoPreview.value) {
       const { error: err } = await supabase.from('planned_expenses').delete().eq('id', id)
       if (err) throw err
@@ -1619,6 +1646,92 @@ export function useFinanceStore() {
         writeLocalStringMapEntry(LOCAL_TX_PLAN_LINKS_KEY, tx.id, null)
       }
     }
+    // Keep linked wishlist item in wishlist and restore status back to 'wanted' if unscheduled
+    if (existing?.wishlist_item_id) {
+      const stillPlanned = plannedExpenses.value.some(
+        p => p.wishlist_item_id === existing.wishlist_item_id && !p.is_paid,
+      )
+      const wish = wishlistItems.value.find(w => w.id === existing.wishlist_item_id)
+      if (wish && !stillPlanned && wish.status === 'planned') {
+        if (!isDemoPreview.value) {
+          await supabase.from('wishlist_items').update({ status: 'wanted' }).eq('id', wish.id)
+        }
+        wish.status = 'wanted'
+      }
+    }
+  }
+
+  /**
+   * Automatically rolls over unpaid planned expenses from earlier months into `targetMonth`
+   * (or from a specific `fromMonth` into `targetMonth` when previewing a future month).
+   * Preserves paid history in past months and prevents duplicates.
+   */
+  async function rolloverPastPlannedExpensesToMonth(targetMonth: string, fromMonth?: string): Promise<number> {
+    const candidates = plannedExpenses.value.filter(p =>
+      !p.is_paid
+      && (fromMonth ? p.month === fromMonth : p.month < targetMonth),
+    )
+    if (candidates.length === 0) return 0
+
+    let movedCount = 0
+    for (const item of candidates) {
+      const alreadyInTarget = plannedExpenses.value.some(p =>
+        p.id !== item.id
+        && p.month === targetMonth
+        && (
+          (item.wishlist_item_id && p.wishlist_item_id === item.wishlist_item_id)
+          || p.title.trim().toLowerCase() === item.title.trim().toLowerCase()
+        ),
+      )
+      if (alreadyInTarget) continue
+
+      // If this item already had direct transactions linked in its old month (partial envelope),
+      // close the old month entry and roll over only the remaining amount into targetMonth.
+      const directTxsInOldMonth = transactions.value.filter(
+        tx => tx.type === 'expense'
+          && tx.planned_expense_id === item.id
+          && String(tx.occurred_at || '').slice(0, 7) === item.month,
+      )
+
+      if (directTxsInOldMonth.length > 0) {
+        const spentNative = directTxsInOldMonth.reduce(
+          (s, tx) => s + convertToAccountCurrency(tx.amount, tx.currency, item.currency),
+          0,
+        )
+        const remainingNative = Math.max(0, Number((item.amount - spentNative).toFixed(2)))
+
+        if (!isDemoPreview.value) {
+          await supabase.from('planned_expenses').update({ is_paid: true }).eq('id', item.id)
+        }
+        item.is_paid = true
+
+        if (remainingNative >= 1) {
+          await savePlannedExpense({
+            title: item.title,
+            amount: remainingNative,
+            currency: item.currency,
+            month: targetMonth,
+            priority: item.priority,
+            is_paid: false,
+            wishlist_item_id: item.wishlist_item_id,
+            linked_tag: item.linked_tag ?? null,
+          })
+          movedCount += 1
+        }
+      }
+      else {
+        if (!isDemoPreview.value) {
+          const { error: updErr } = await supabase
+            .from('planned_expenses')
+            .update({ month: targetMonth })
+            .eq('id', item.id)
+          if (updErr) continue
+        }
+        item.month = targetMonth
+        movedCount += 1
+      }
+    }
+    return movedCount
   }
 
   async function saveWishlistItem(payload: {
@@ -1680,6 +1793,21 @@ export function useFinanceStore() {
       const normalized: WishlistItem = { ...data, price: Number(data.price || 0) }
       const idx = wishlistItems.value.findIndex(w => w.id === payload.id)
       if (idx !== -1) wishlistItems.value[idx] = normalized
+      // Keep any unpaid linked planned expenses in sync when wishlist item is edited
+      const linkedPlans = plannedExpenses.value.filter(p => p.wishlist_item_id === payload.id && !p.is_paid)
+      for (const lp of linkedPlans) {
+        await savePlannedExpense({
+          id: lp.id,
+          title: normalized.title,
+          amount: Math.max(1, normalized.price),
+          currency: normalized.currency,
+          month: lp.month,
+          priority: lp.priority,
+          is_paid: lp.is_paid,
+          wishlist_item_id: normalized.id,
+          linked_tag: lp.linked_tag ?? null,
+        })
+      }
       return normalized
     }
 
@@ -1701,7 +1829,13 @@ export function useFinanceStore() {
 
   async function scheduleWishlistToMonth(item: WishlistItem, priority: PlannedPriority = 'want', month?: string) {
     const targetMonth = month || new Date().toISOString().slice(0, 7)
+    // Update existing unpaid linked plan instead of duplicating
+    const existingPlan = plannedExpenses.value.find(
+      p => p.wishlist_item_id === item.id && !p.is_paid,
+    )
+
     await savePlannedExpense({
+      id: existingPlan?.id,
       title: item.title,
       amount: Math.max(1, item.price),
       currency: item.currency,
@@ -1709,6 +1843,7 @@ export function useFinanceStore() {
       priority,
       is_paid: false,
       wishlist_item_id: item.id,
+      linked_tag: existingPlan?.linked_tag ?? null,
     })
 
     if (item.status !== 'planned') {
@@ -1716,6 +1851,19 @@ export function useFinanceStore() {
         await supabase.from('wishlist_items').update({ status: 'planned' }).eq('id', item.id)
       }
       item.status = 'planned'
+    }
+  }
+
+  async function unscheduleWishlistFromPlan(item: WishlistItem) {
+    const linked = plannedExpenses.value.filter(p => p.wishlist_item_id === item.id && !p.is_paid)
+    for (const lp of linked) {
+      await deletePlannedExpense(lp.id)
+    }
+    if (item.status === 'planned') {
+      if (!isDemoPreview.value) {
+        await supabase.from('wishlist_items').update({ status: 'wanted' }).eq('id', item.id)
+      }
+      item.status = 'wanted'
     }
   }
 
@@ -1729,10 +1877,13 @@ export function useFinanceStore() {
     }
     item.status = 'purchased'
 
-    // Mark linked planned expense as paid if exists
-    const linked = plannedExpenses.value.find(p => p.wishlist_item_id === item.id && !p.is_paid)
-    if (linked) {
-      await togglePlannedPaid(linked)
+    // Mark all linked unpaid planned expenses as paid
+    const linkedList = plannedExpenses.value.filter(p => p.wishlist_item_id === item.id && !p.is_paid)
+    for (const linked of linkedList) {
+      if (!isDemoPreview.value) {
+        await supabase.from('planned_expenses').update({ is_paid: true }).eq('id', linked.id)
+      }
+      linked.is_paid = true
     }
 
     if (createExpenseTx && item.price > 0) {
@@ -1986,6 +2137,7 @@ export function useFinanceStore() {
     initialized,
     loading,
     error,
+    rolloverCount,
     loadAll,
     resetStore,
     addTransaction,
@@ -2008,8 +2160,10 @@ export function useFinanceStore() {
     savePlannedExpense,
     togglePlannedPaid,
     deletePlannedExpense,
+    rolloverPastPlannedExpensesToMonth,
     saveWishlistItem,
     scheduleWishlistToMonth,
+    unscheduleWishlistFromPlan,
     markWishlistPurchased,
     deleteWishlistItem,
     savePlannedIncome,

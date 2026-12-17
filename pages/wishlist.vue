@@ -10,15 +10,16 @@ import {
   Trash2,
   X,
 } from 'lucide-vue-next'
-import type { PlannedPriority, WishlistItem, WishlistStatus } from '~/types/finance'
+import type { PlannedExpense, PlannedPriority, WishlistItem, WishlistStatus } from '~/types/finance'
 import { formatMoney, safeHttpUrl } from '~/utils/format'
-import { PLANNED_PRIORITIES } from '~/utils/priorities'
+import { getPriorityMeta, PLANNED_PRIORITIES } from '~/utils/priorities'
 
 const store = useFinanceStore()
 const { toUah } = useRates()
 const { askFromAnywhere } = useAiChat()
 
-const statusFilter = ref<'all' | WishlistStatus>('wanted')
+// Default to 'active' (both 'wanted' and 'planned') so adding to Plan NEVER hides an item from Wishlist!
+const statusFilter = ref<'active' | 'all' | WishlistStatus>('active')
 const modalOpen = ref(false)
 const editingItem = ref<WishlistItem | null>(null)
 const notice = ref<string | null>(null)
@@ -26,7 +27,29 @@ const notice = ref<string | null>(null)
 // Quick schedule-to-month bottom sheet state
 const schedulingItem = ref<WishlistItem | null>(null)
 const schedulePriority = ref<PlannedPriority>('want')
+const scheduleMonth = ref<string>(new Date().toISOString().slice(0, 7))
 const scheduling = ref(false)
+
+const currentMonthKey = computed(() => {
+  const now = new Date()
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`
+})
+
+const nextMonthKey = computed(() => {
+  const now = new Date()
+  const next = new Date(now.getFullYear(), now.getMonth() + 1, 1)
+  return `${next.getFullYear()}-${String(next.getMonth() + 1).padStart(2, '0')}`
+})
+
+function formatMonthShortUk(monthKey: string): string {
+  const [y, m] = monthKey.split('-').map(Number)
+  if (!y || !m) return monthKey
+  return new Intl.DateTimeFormat('uk-UA', { month: 'short', year: 'numeric' }).format(new Date(y, m - 1, 1))
+}
+
+function getLinkedPlan(wishlistItemId: string): PlannedExpense | null {
+  return store.plannedExpenses.value.find(p => p.wishlist_item_id === wishlistItemId && !p.is_paid) || null
+}
 
 // Quick purchase confirmation bottom sheet
 const purchasingItem = ref<WishlistItem | null>(null)
@@ -34,10 +57,23 @@ const purchaseCreateTx = ref(true)
 const purchaseAccountId = ref<string>('')
 const purchasing = ref(false)
 
+const statusCounts = computed(() => {
+  const list = store.wishlistItems.value
+  return {
+    active: list.filter(w => w.status !== 'purchased').length,
+    wanted: list.filter(w => w.status === 'wanted').length,
+    planned: list.filter(w => w.status === 'planned').length,
+    purchased: list.filter(w => w.status === 'purchased').length,
+    all: list.length,
+  }
+})
+
 const filtered = computed(() =>
-  store.wishlistItems.value.filter(item =>
-    statusFilter.value === 'all' ? true : item.status === statusFilter.value,
-  ),
+  store.wishlistItems.value.filter((item) => {
+    if (statusFilter.value === 'all') return true
+    if (statusFilter.value === 'active') return item.status !== 'purchased'
+    return item.status === statusFilter.value
+  }),
 )
 
 const totalWantedUah = computed(() =>
@@ -57,16 +93,32 @@ function openEdit(item: WishlistItem) {
 }
 
 function openSchedule(item: WishlistItem) {
+  const existing = getLinkedPlan(item.id)
   schedulingItem.value = item
-  schedulePriority.value = 'want'
+  schedulePriority.value = existing?.priority || (item.priority === 'high' ? 'important' : item.priority === 'low' ? 'optional' : 'want')
+  scheduleMonth.value = existing?.month || currentMonthKey.value
 }
 
 async function confirmSchedule() {
   if (!schedulingItem.value) return
   scheduling.value = true
   try {
-    await store.scheduleWishlistToMonth(schedulingItem.value, schedulePriority.value)
-    notice.value = `«${schedulingItem.value.title}» додано в План на цей місяць!`
+    const prioMeta = getPriorityMeta(schedulePriority.value)
+    await store.scheduleWishlistToMonth(schedulingItem.value, schedulePriority.value, scheduleMonth.value)
+    notice.value = `«${schedulingItem.value.title}» у плані (${prioMeta.emoji} ${prioMeta.label}, ${formatMonthShortUk(scheduleMonth.value)}) і залишається у віш-лісті!`
+    schedulingItem.value = null
+  }
+  finally {
+    scheduling.value = false
+  }
+}
+
+async function confirmUnschedule() {
+  if (!schedulingItem.value) return
+  scheduling.value = true
+  try {
+    await store.unscheduleWishlistFromPlan(schedulingItem.value)
+    notice.value = `«${schedulingItem.value.title}» прибрано з плану місяця (залишилось у віш-лісті).`
     schedulingItem.value = null
   }
   finally {
@@ -140,10 +192,11 @@ const priorityLabel: Record<WishlistItem['priority'], string> = {
     <div class="flex items-center gap-1.5 overflow-x-auto pb-1">
       <button
         v-for="tab in ([
-          { k: 'wanted', l: 'Хочу' },
-          { k: 'planned', l: 'У плані' },
-          { k: 'purchased', l: 'Куплено' },
-          { k: 'all', l: 'Усі' },
+          { k: 'active', l: 'Активні', c: statusCounts.active },
+          { k: 'wanted', l: 'Не в плані', c: statusCounts.wanted },
+          { k: 'planned', l: 'У плані', c: statusCounts.planned },
+          { k: 'purchased', l: 'Куплено', c: statusCounts.purchased },
+          { k: 'all', l: 'Усі', c: statusCounts.all },
         ] as const)"
         :key="tab.k"
         type="button"
@@ -155,7 +208,7 @@ const priorityLabel: Record<WishlistItem['priority'], string> = {
         "
         @click="statusFilter = tab.k"
       >
-        {{ tab.l }}
+        {{ tab.l }} ({{ tab.c }})
       </button>
     </div>
 
@@ -225,7 +278,16 @@ const priorityLabel: Record<WishlistItem['priority'], string> = {
                 {{ priorityLabel[item.priority] }}
               </span>
               <span
-                v-if="item.status === 'planned'"
+                v-if="getLinkedPlan(item.id)"
+                class="text-[10px] px-2 py-0.5 rounded-full font-semibold"
+                :class="getPriorityMeta(getLinkedPlan(item.id)!.priority).badgeClass"
+              >
+                {{ getPriorityMeta(getLinkedPlan(item.id)!.priority).emoji }}
+                {{ getPriorityMeta(getLinkedPlan(item.id)!.priority).label }}
+                · {{ formatMonthShortUk(getLinkedPlan(item.id)!.month) }}
+              </span>
+              <span
+                v-else-if="item.status === 'planned'"
                 class="text-[10px] px-2 py-0.5 rounded-full bg-purple-100 text-purple-700 dark:bg-purple-950/60 dark:text-purple-300 font-semibold"
               >
                 У плані місяця
@@ -252,7 +314,7 @@ const priorityLabel: Record<WishlistItem['priority'], string> = {
             @click="openSchedule(item)"
           >
             <CalendarPlus class="w-3.5 h-3.5" />
-            <span>У план місяця</span>
+            <span>{{ getLinkedPlan(item.id) ? 'Змінити в плані' : 'У план місяця' }}</span>
           </button>
 
           <button
@@ -287,11 +349,33 @@ const priorityLabel: Record<WishlistItem['priority'], string> = {
         <div class="w-full sm:max-w-sm bg-white dark:bg-zinc-900 rounded-t-3xl sm:rounded-3xl border border-slate-200 dark:border-zinc-800 p-5 pb-safe space-y-4">
           <div class="flex items-center justify-between">
             <div>
-              <h3 class="font-bold text-sm">Запланувати на цей місяць</h3>
+              <h3 class="font-bold text-sm">
+                {{ getLinkedPlan(schedulingItem.id) ? 'Змінити місце в плані' : 'Додати в план місяця' }}
+              </h3>
               <p class="text-xs text-slate-500 truncate max-w-[240px]">{{ schedulingItem.title }}</p>
             </div>
             <button type="button" class="p-1.5 rounded-xl text-slate-400" @click="schedulingItem = null">
               <X class="w-5 h-5" />
+            </button>
+          </div>
+
+          <!-- Month Quick Toggle -->
+          <div class="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-100 dark:bg-zinc-800 text-xs font-medium">
+            <button
+              type="button"
+              class="py-1.5 px-2 rounded-lg transition capitalize"
+              :class="scheduleMonth === currentMonthKey ? 'bg-white dark:bg-zinc-900 shadow-sm text-slate-900 dark:text-white' : 'text-slate-500'"
+              @click="scheduleMonth = currentMonthKey"
+            >
+              Цей ({{ formatMonthShortUk(currentMonthKey) }})
+            </button>
+            <button
+              type="button"
+              class="py-1.5 px-2 rounded-lg transition capitalize"
+              :class="scheduleMonth === nextMonthKey ? 'bg-white dark:bg-zinc-900 shadow-sm text-slate-900 dark:text-white' : 'text-slate-500'"
+              @click="scheduleMonth = nextMonthKey"
+            >
+              Наступний ({{ formatMonthShortUk(nextMonthKey) }})
             </button>
           </div>
 
@@ -309,9 +393,24 @@ const priorityLabel: Record<WishlistItem['priority'], string> = {
             </button>
           </div>
 
-          <button type="button" class="btn-primary w-full py-2.5" :disabled="scheduling" @click="confirmSchedule">
-            {{ scheduling ? 'Додаю...' : 'Додати в план місяця' }}
-          </button>
+          <p class="text-[11px] text-slate-500 dark:text-zinc-400 leading-snug">
+            Товар залишиться у віш-лісті, а якщо не купиш до кінця місяця — автоматично перенесеться на наступний.
+          </p>
+
+          <div class="flex items-center gap-2 pt-1">
+            <button
+              v-if="getLinkedPlan(schedulingItem.id)"
+              type="button"
+              class="px-3 py-2.5 rounded-xl text-xs font-medium text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 dark:hover:bg-rose-950/70 transition shrink-0"
+              :disabled="scheduling"
+              @click="confirmUnschedule"
+            >
+              Прибрати з плану
+            </button>
+            <button type="button" class="btn-primary flex-1 py-2.5" :disabled="scheduling" @click="confirmSchedule">
+              {{ scheduling ? 'Зберігаю...' : getLinkedPlan(schedulingItem.id) ? 'Оновити в плані' : 'Додати в план' }}
+            </button>
+          </div>
         </div>
       </div>
     </Teleport>
