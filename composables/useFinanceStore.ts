@@ -1505,7 +1505,7 @@ export function useFinanceStore() {
     if (!Number.isFinite(cleanAmount) || cleanAmount <= 0) throw new Error('Сума має бути додатним числом')
 
     const cleanTag = payload.linked_tag
-      ? String(payload.linked_tag).trim().replace(/^#+/, '').slice(0, 60) || null
+      ? String(payload.linked_tag).trim().replace(/^#+/, '').slice(0, 90) || null
       : null
 
     const clean = {

@@ -1,7 +1,15 @@
 <script setup lang="ts">
 import { ListChecks, Tag, X } from 'lucide-vue-next'
 import type { CurrencyCode, PlannedExpense, PlannedPriority } from '~/types/finance'
-import { collectAvailableEnvelopeTags } from '~/utils/plannedEnvelopes'
+import { formatDateUk, formatMoney, toIsoDateOnly } from '~/utils/format'
+import {
+  collectAvailableEnvelopeTags,
+  encodeLinkedTag,
+  extractTransactionTags,
+  normalizeEnvelopeTag,
+  parseLinkedTag,
+  type TagMatchMode,
+} from '~/utils/plannedEnvelopes'
 import { PLANNED_PRIORITIES } from '~/utils/priorities'
 
 const props = defineProps<{
@@ -16,8 +24,10 @@ const emit = defineEmits<{
 }>()
 
 const store = useFinanceStore()
+const { txToUah } = useRates()
 const saving = ref(false)
 const err = ref<string | null>(null)
+const tagModeManuallyPicked = ref(false)
 
 const form = reactive({
   id: undefined as string | undefined,
@@ -27,6 +37,8 @@ const form = reactive({
   priority: 'important' as PlannedPriority,
   is_paid: false,
   linked_tag: '',
+  tagMode: 'month' as TagMatchMode,
+  tagSinceDate: toIsoDateOnly(new Date()),
   repeatMonthly: false,
   dueDay: 5,
 })
@@ -43,18 +55,76 @@ const availableTags = computed(() => {
   return Array.from(seen.values())
 })
 
+const categoryNameMap = computed(() => {
+  const m = new Map<string, string>()
+  for (const c of store.categories.value) m.set(c.id, c.name)
+  return m
+})
+
+// Detects whether this month ALREADY has expenses matching the chosen tag (e.g. previous dog-food order!)
+const existingMonthTagStats = computed(() => {
+  const norm = normalizeEnvelopeTag(form.linked_tag)
+  if (!norm) return { count: 0, totalUah: 0 }
+  let count = 0
+  let totalUah = 0
+  for (const tx of store.transactions.value) {
+    if (tx.type !== 'expense') continue
+    if (String(tx.occurred_at || '').slice(0, 7) !== props.month) continue
+    if (tx.planned_expense_id && tx.planned_expense_id !== form.id) continue
+    const tags = extractTransactionTags(tx, categoryNameMap.value)
+    if (tags.has(norm)) {
+      count += 1
+      totalUah += txToUah(tx)
+    }
+  }
+  return { count, totalUah: Math.round(totalUah) }
+})
+
+function pickQuickTag(tag: string) {
+  const isSame = form.linked_tag.trim().toLowerCase() === tag.toLowerCase()
+  form.linked_tag = isSame ? '' : tag
+}
+
+// Smart default mode when adding a new plan item with a tag:
+// - If this month ALREADY has earlier expenses with this tag -> default to 'since' (today) so old receipts aren't pulled!
+// - If tag is "Разове" -> default to 'label' (visual badge only)
+watch(
+  () => form.linked_tag,
+  () => {
+    if (form.id || tagModeManuallyPicked.value) return
+    const norm = normalizeEnvelopeTag(form.linked_tag)
+    if (!norm) return
+    if (norm === 'разове') {
+      form.tagMode = 'label'
+      return
+    }
+    if (existingMonthTagStats.value.count > 0) {
+      form.tagMode = 'since'
+      form.tagSinceDate = toIsoDateOnly(new Date())
+    }
+    else {
+      form.tagMode = 'month'
+    }
+  },
+)
+
 watch(
   () => [props.open, props.item, props.defaultPriority],
   () => {
     err.value = null
+    tagModeManuallyPicked.value = false
+    const todayIso = toIsoDateOnly(new Date())
     if (props.item) {
+      const parsed = parseLinkedTag(props.item.linked_tag)
       form.id = props.item.id
       form.title = props.item.title
       form.amount = props.item.amount
       form.currency = props.item.currency
       form.priority = props.item.priority
       form.is_paid = props.item.is_paid
-      form.linked_tag = props.item.linked_tag || ''
+      form.linked_tag = parsed.tag || ''
+      form.tagMode = parsed.mode
+      form.tagSinceDate = parsed.sinceDate || String(props.item.created_at || todayIso).slice(0, 10)
       form.repeatMonthly = false
       form.dueDay = 5
     }
@@ -66,6 +136,8 @@ watch(
       form.priority = props.defaultPriority || 'very_important'
       form.is_paid = false
       form.linked_tag = ''
+      form.tagMode = 'month'
+      form.tagSinceDate = todayIso
       form.repeatMonthly = false
       form.dueDay = 5
     }
@@ -102,7 +174,7 @@ async function handleSubmit() {
         priority: form.priority,
         is_paid: form.is_paid,
         wishlist_item_id: props.item?.wishlist_item_id || null,
-        linked_tag: form.linked_tag.trim() || null,
+        linked_tag: encodeLinkedTag(form.linked_tag, form.tagMode, form.tagSinceDate),
       })
     }
     emit('close')
@@ -215,13 +287,59 @@ async function handleSubmit() {
                     ? 'bg-violet-600 text-white border-violet-600'
                     : 'bg-slate-50 dark:bg-zinc-800/80 border-slate-200 dark:border-zinc-700 text-slate-600 dark:text-zinc-300 hover:border-violet-400'
                 "
-                @click="form.linked_tag = form.linked_tag.trim().toLowerCase() === tag.toLowerCase() ? '' : tag"
+                @click="pickQuickTag(tag)"
               >
                 #{{ tag }}
               </button>
             </div>
-            <p class="text-[11px] text-slate-400 leading-snug">
-              Відображається коротким бейджем у рядку плану, а витрати з такою категорією або #тегом автоматично зараховуються в конверт.
+
+            <!-- Tag matching mode selector (shown once a tag is filled) -->
+            <div v-if="form.linked_tag.trim()" class="pt-1 space-y-1.5">
+              <div class="grid grid-cols-3 gap-1 p-1 rounded-xl bg-slate-100 dark:bg-zinc-800 text-[11px] font-medium">
+                <button
+                  type="button"
+                  class="py-1.5 px-2 rounded-lg transition"
+                  :class="form.tagMode === 'since' ? 'bg-white dark:bg-zinc-900 shadow-sm text-slate-900 dark:text-white' : 'text-slate-500'"
+                  @click="form.tagMode = 'since'; tagModeManuallyPicked = true"
+                >
+                  З {{ formatDateUk(form.tagSinceDate) }}
+                </button>
+                <button
+                  type="button"
+                  class="py-1.5 px-2 rounded-lg transition"
+                  :class="form.tagMode === 'label' ? 'bg-white dark:bg-zinc-900 shadow-sm text-slate-900 dark:text-white' : 'text-slate-500'"
+                  @click="form.tagMode = 'label'; tagModeManuallyPicked = true"
+                >
+                  Тільки бейдж
+                </button>
+                <button
+                  type="button"
+                  class="py-1.5 px-2 rounded-lg transition"
+                  :class="form.tagMode === 'month' ? 'bg-white dark:bg-zinc-900 shadow-sm text-slate-900 dark:text-white' : 'text-slate-500'"
+                  @click="form.tagMode = 'month'; tagModeManuallyPicked = true"
+                >
+                  За весь місяць
+                </button>
+              </div>
+
+              <p
+                v-if="existingMonthTagStats.count > 0 && form.tagMode === 'since'"
+                class="text-[11px] text-amber-600 dark:text-amber-400 leading-snug"
+              >
+                У цьому місяці вже є {{ existingMonthTagStats.count }} чеки по «{{ form.linked_tag.trim() }}» ({{ formatMoney(existingMonthTagStats.totalUah, 'UAH', { decimals: 0 }) }}) — рахуватимуться лише нові витрати з {{ formatDateUk(form.tagSinceDate) }}.
+              </p>
+              <p v-else-if="form.tagMode === 'label'" class="text-[11px] text-slate-400 leading-snug">
+                Просто кольорова мітка на рядку — старі чеки не підтягуються (чеки можна прив'язати вручну).
+              </p>
+              <p v-else-if="form.tagMode === 'since'" class="text-[11px] text-slate-400 leading-snug">
+                Авто-підтягуватимуться лише нові витрати з {{ formatDateUk(form.tagSinceDate) }} — ідеально для повторного замовлення в тому ж місяці.
+              </p>
+              <p v-else class="text-[11px] text-slate-400 leading-snug">
+                Авто-підтягуватимуться всі витрати за цей місяць із цією категорією або #тегом (без подвійного списання).
+              </p>
+            </div>
+            <p v-else class="text-[11px] text-slate-400 leading-snug">
+              Обери тег, щоб додати кольоровий бейдж або автоматично відстежувати витрати в конверті.
             </p>
           </div>
 

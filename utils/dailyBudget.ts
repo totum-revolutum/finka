@@ -1,6 +1,6 @@
 import type { PlannedExpense, Transaction, UserSettings } from '~/types/finance'
 import { getMonthRange, getWeekRange, toIsoDateOnly } from '~/utils/format'
-import { extractTransactionTags, normalizeEnvelopeTag } from '~/utils/plannedEnvelopes'
+import { extractTransactionTags, parseLinkedTag } from '~/utils/plannedEnvelopes'
 
 export const DEFAULT_DAILY_CATEGORY_NAMES = [
   'Продукти',
@@ -110,10 +110,15 @@ export function computeDailyBudgetPeriodLimit(
   return Math.round((weekly / 7) * days)
 }
 
+export interface ActivePlanTagRule {
+  normTag: string
+  sinceDate: string | null
+}
+
 export interface DailyFilterContext {
   dailyCategoryIds: Set<string>
   categoryNameById: Map<string, string>
-  activePlanTagsByMonth: Map<string, Set<string>>
+  activePlanTagsByMonth: Map<string, ActivePlanTagRule[]>
   excludePlannedFromDaily: boolean
 }
 
@@ -130,16 +135,16 @@ export function buildDailyFilterContext(params: {
     categoryNameById.set(c.id, c.name)
   }
 
-  const activePlanTagsByMonth = new Map<string, Set<string>>()
+  const activePlanTagsByMonth = new Map<string, ActivePlanTagRule[]>()
   for (const plan of params.plannedExpenses) {
-    const normTag = normalizeEnvelopeTag(plan.linked_tag)
-    if (!normTag || !plan.month) continue
+    const parsed = parseLinkedTag(plan.linked_tag)
+    if (!parsed.normTag || parsed.mode === 'label' || !plan.month) continue
     let bucket = activePlanTagsByMonth.get(plan.month)
     if (!bucket) {
-      bucket = new Set<string>()
+      bucket = []
       activePlanTagsByMonth.set(plan.month, bucket)
     }
-    bucket.add(normTag)
+    bucket.push({ normTag: parsed.normTag, sinceDate: parsed.sinceDate })
   }
 
   return {
@@ -176,12 +181,15 @@ export function isTransactionInDailyBudget(
 
   if (ctx.excludePlannedFromDaily) {
     if (tx.planned_expense_id) return false
-    const txMonth = String(tx.occurred_at || '').slice(0, 7)
-    const monthTags = txMonth ? ctx.activePlanTagsByMonth.get(txMonth) : undefined
-    if (monthTags && monthTags.size > 0) {
+    const txDateIso = String(tx.occurred_at || '').slice(0, 10)
+    const txMonth = txDateIso.slice(0, 7)
+    const monthRules = txMonth ? ctx.activePlanTagsByMonth.get(txMonth) : undefined
+    if (monthRules && monthRules.length > 0) {
       const txTags = extractTransactionTags(tx, ctx.categoryNameById)
-      for (const tag of txTags) {
-        if (monthTags.has(tag)) return false
+      for (const rule of monthRules) {
+        if (!txTags.has(rule.normTag)) continue
+        if (rule.sinceDate && txDateIso < rule.sinceDate) continue
+        return false
       }
     }
   }

@@ -7,7 +7,7 @@ import { assertTextLength, PROMPT_INJECTION_GUARD, wrapExternalData } from '~/se
 import { getTxAmountUah } from '~/utils/currency'
 import { formatNumbersInText } from '~/utils/format'
 import { sanitizeShortLabel } from '~/utils/piiMasker'
-import { extractTransactionTags, normalizeEnvelopeTag } from '~/utils/plannedEnvelopes'
+import { doesTransactionMatchPlanTag, extractTransactionTags, normalizeEnvelopeTag } from '~/utils/plannedEnvelopes'
 
 const LARGE_EXPENSE_THRESHOLD_UAH = 3000
 
@@ -141,7 +141,7 @@ export default defineEventHandler(async (event) => {
     }
     else if (tx.type === 'expense' && !tx.planned_expense_id && normalizedTags.size > 0) {
       const autoPlan = allPlans.find(
-        p => p.month === txMonth && p.linked_tag && normalizedTags.has(normalizeEnvelopeTag(p.linked_tag)),
+        p => p.month === txMonth && doesTransactionMatchPlanTag(dateIso, normalizedTags, p.linked_tag),
       )
       if (autoPlan) matchedPlanTitle = autoPlan.title
     }

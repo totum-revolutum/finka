@@ -12,7 +12,7 @@ import { buildDebtItems, compareDebtStrategies } from '~/utils/debtSimulator'
 import { computeIncomeWindowMath, computeSafeToSpendMath, resolveMonthlyLivingBudget, type SafeToSpendResult, type WindowObligationItem } from '~/utils/financeWindow'
 import { getDaysRemainingInWeekInclusive, getMonthRange, getWeekRange } from '~/utils/format'
 import { sanitizeShortLabel } from '~/utils/piiMasker'
-import { computePlannedEnvelopesMap } from '~/utils/plannedEnvelopes'
+import { computePlannedEnvelopesMap, parseLinkedTag } from '~/utils/plannedEnvelopes'
 
 export interface CreditCardCondition {
   label: string
@@ -366,7 +366,7 @@ export async function calculateFinanceSnapshot(
       limitUah,
       spentUah,
       remainingUah,
-      linkedTag: env?.linkedTag || p.linked_tag || null,
+      linkedTag: env?.linkedTag ?? parseLinkedTag(p.linked_tag).tag,
     })
   }
 
@@ -380,7 +380,7 @@ export async function calculateFinanceSnapshot(
       return {
         title: p.title,
         priority: p.priority,
-        linkedTag: env?.linkedTag || p.linked_tag || null,
+        linkedTag: env?.linkedTag ?? parseLinkedTag(p.linked_tag).tag,
         limitUah,
         spentUah,
         remainingUah,

@@ -17,7 +17,7 @@ import {
 } from 'lucide-vue-next'
 import type { Category, PlannedExpense, Transaction, TransactionType } from '~/types/finance'
 import { formatDateUk, formatMoney } from '~/utils/format'
-import { computePlannedEnvelopesMap, extractTransactionTags, normalizeEnvelopeTag } from '~/utils/plannedEnvelopes'
+import { computePlannedEnvelopesMap, doesTransactionMatchPlanTag, extractTransactionTags, parseLinkedTag } from '~/utils/plannedEnvelopes'
 
 const store = useFinanceStore()
 const { toUah, txToUah } = useRates()
@@ -155,11 +155,12 @@ function getLinkedPlanForTx(tx: Transaction): { plan: PlannedExpense; isAuto: bo
     const direct = store.plannedExpenses.value.find(p => p.id === tx.planned_expense_id)
     if (direct) return { plan: direct, isAuto: false }
   }
-  const txMonth = String(tx.occurred_at || '').slice(0, 7)
+  const txDateIso = String(tx.occurred_at || '').slice(0, 10)
+  const txMonth = txDateIso.slice(0, 7)
   const txTags = extractTransactionTags(tx, categoryNameMap.value)
   if (txTags.size === 0) return null
   const auto = store.plannedExpenses.value.find(
-    p => p.month === txMonth && p.linked_tag && txTags.has(normalizeEnvelopeTag(p.linked_tag)),
+    p => p.month === txMonth && doesTransactionMatchPlanTag(txDateIso, txTags, p.linked_tag),
   )
   return auto ? { plan: auto, isAuto: true } : null
 }
@@ -173,8 +174,9 @@ function getTxHashtag(tx: Transaction): string | null {
   const match = text.match(/#([\p{L}\p{N}_-]{2,40})/u)
   if (match) return `#${match[1]}`
   const linked = getLinkedPlanForTx(tx)
-  if (linked?.isAuto && linked.plan.linked_tag) {
-    return `#${linked.plan.linked_tag.replace(/^#+/, '')}`
+  const linkedTagDisplay = linked?.isAuto ? parseLinkedTag(linked.plan.linked_tag).tag : null
+  if (linkedTagDisplay) {
+    return `#${linkedTagDisplay}`
   }
   return null
 }

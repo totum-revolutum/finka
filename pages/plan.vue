@@ -23,7 +23,7 @@ import type { PlannedExpense, PlannedIncome, PlannedPriority, RecurringBill, Wis
 import { computeDebtObligations } from '~/utils/debtObligations'
 import { computeIncomeWindowMath, resolveMonthlyLivingBudget } from '~/utils/financeWindow'
 import { formatDateUk, formatMoney, safeHttpUrl } from '~/utils/format'
-import { computePlannedEnvelopesMap, type PlannedEnvelopeProgress } from '~/utils/plannedEnvelopes'
+import { computePlannedEnvelopesMap, parseLinkedTag, type PlannedEnvelopeProgress } from '~/utils/plannedEnvelopes'
 import { PLANNED_PRIORITIES } from '~/utils/priorities'
 
 const store = useFinanceStore()
@@ -215,6 +215,7 @@ const plannedRemainingUahById = computed(() => {
 function getEnvelope(item: PlannedExpense): PlannedEnvelopeProgress {
   const existing = envelopeMap.value.get(item.id)
   if (existing) return existing
+  const parsed = parseLinkedTag(item.linked_tag)
   const limitUah = Math.max(0, Math.round(toUah(item.amount, item.currency)))
   return {
     planId: item.id,
@@ -223,9 +224,11 @@ function getEnvelope(item: PlannedExpense): PlannedEnvelopeProgress {
     remainingUah: item.is_paid ? 0 : limitUah,
     overspentUah: 0,
     progressPct: 0,
-    isEnvelope: Boolean(item.linked_tag),
+    isEnvelope: Boolean(parsed.tag && parsed.mode !== 'label'),
     isFullySpent: false,
-    linkedTag: item.linked_tag || null,
+    linkedTag: parsed.tag,
+    linkedTagMode: parsed.mode,
+    linkedTagSinceDate: parsed.sinceDate,
     transactions: [],
   }
 }
@@ -851,9 +854,22 @@ function openEditBill(bill: RecurringBill) {
                           v-if="getEnvelope(item).linkedTag"
                           class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-semibold shrink-0"
                           :class="tagBadgeClass(getEnvelope(item).linkedTag!)"
+                          :title="
+                            getEnvelope(item).linkedTagMode === 'since' && getEnvelope(item).linkedTagSinceDate
+                              ? `Рахує лише нові витрати з ${formatDateUk(getEnvelope(item).linkedTagSinceDate!)}`
+                              : getEnvelope(item).linkedTagMode === 'label'
+                                ? 'Візуальна мітка (чеки додаються вручну)'
+                                : 'Авто-конверт за весь місяць'
+                          "
                         >
                           <Tag class="w-2.5 h-2.5" />
                           <span>{{ getEnvelope(item).linkedTag }}</span>
+                          <span
+                            v-if="getEnvelope(item).linkedTagMode === 'since' && getEnvelope(item).linkedTagSinceDate"
+                            class="opacity-75 font-normal"
+                          >
+                            · з {{ formatDateUk(getEnvelope(item).linkedTagSinceDate!) }}
+                          </span>
                         </span>
                       </div>
                       <div v-if="item.is_paid" class="text-[10px] text-emerald-600 dark:text-emerald-400 mt-0.5">

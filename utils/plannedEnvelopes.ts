@@ -1,5 +1,14 @@
 import type { Category, PlannedExpense, Transaction } from '~/types/finance'
 
+export type TagMatchMode = 'month' | 'since' | 'label'
+
+export interface ParsedLinkedTag {
+  tag: string | null
+  normTag: string
+  mode: TagMatchMode
+  sinceDate: string | null // 'YYYY-MM-DD' when mode === 'since'
+}
+
 export interface LinkedEnvelopeTransaction {
   id: string
   title: string
@@ -22,12 +31,90 @@ export interface PlannedEnvelopeProgress {
   isEnvelope: boolean
   isFullySpent: boolean
   linkedTag: string | null
+  linkedTagMode: TagMatchMode
+  linkedTagSinceDate: string | null
   transactions: LinkedEnvelopeTransaction[]
 }
 
 export function normalizeEnvelopeTag(raw?: string | null): string {
   if (!raw) return ''
   return String(raw).trim().replace(/^#+/, '').trim().toLowerCase()
+}
+
+/**
+ * Parses `planned_expenses.linked_tag` into display tag + matching mode:
+ * - "label:Собаки"            -> visual badge only, does NOT auto-pull transactions by tag
+ * - "since:2026-12-17|Собаки" -> auto-pulls tag transactions with date >= 2026-12-17 only
+ * - "Подарунки"               -> auto-pulls all tag transactions for the whole month (legacy default)
+ */
+export function parseLinkedTag(raw?: string | null): ParsedLinkedTag {
+  if (!raw) {
+    return { tag: null, normTag: '', mode: 'month', sinceDate: null }
+  }
+  const trimmed = String(raw).trim()
+  if (!trimmed) {
+    return { tag: null, normTag: '', mode: 'month', sinceDate: null }
+  }
+
+  const labelMatch = trimmed.match(/^label:(.+)$/i)
+  if (labelMatch) {
+    const clean = labelMatch[1].trim().replace(/^#+/, '').trim()
+    return {
+      tag: clean || null,
+      normTag: normalizeEnvelopeTag(clean),
+      mode: 'label',
+      sinceDate: null,
+    }
+  }
+
+  const sinceMatch = trimmed.match(/^since:(\d{4}-\d{2}-\d{2})\|(.+)$/i)
+  if (sinceMatch) {
+    const sinceDate = sinceMatch[1]
+    const clean = sinceMatch[2].trim().replace(/^#+/, '').trim()
+    return {
+      tag: clean || null,
+      normTag: normalizeEnvelopeTag(clean),
+      mode: 'since',
+      sinceDate,
+    }
+  }
+
+  const clean = trimmed.replace(/^#+/, '').trim()
+  return {
+    tag: clean || null,
+    normTag: normalizeEnvelopeTag(clean),
+    mode: 'month',
+    sinceDate: null,
+  }
+}
+
+export function encodeLinkedTag(
+  rawTag?: string | null,
+  mode: TagMatchMode = 'month',
+  sinceDate?: string | null,
+): string | null {
+  const clean = String(rawTag || '').trim().replace(/^#+/, '').trim()
+  if (!clean) return null
+  if (mode === 'label') return `label:${clean}`
+  if (mode === 'since') {
+    const iso = (sinceDate || new Date().toISOString().slice(0, 10)).slice(0, 10)
+    return `since:${iso}|${clean}`
+  }
+  return clean
+}
+
+export function doesTransactionMatchPlanTag(
+  txDateIso: string,
+  txTags: Set<string>,
+  rawLinkedTag?: string | null,
+): boolean {
+  const parsed = parseLinkedTag(rawLinkedTag)
+  if (!parsed.normTag || parsed.mode === 'label') return false
+  if (!txTags.has(parsed.normTag)) return false
+  if (parsed.mode === 'since' && parsed.sinceDate && txDateIso.slice(0, 10) < parsed.sinceDate) {
+    return false
+  }
+  return true
 }
 
 /**
@@ -117,9 +204,10 @@ export function collectAvailableEnvelopeTags(
  *
  * Rules:
  * - Only `expense` transactions within `plan.month` ('YYYY-MM') count.
- * - A transaction matches a plan if:
- *   1) `tx.planned_expense_id === plan.id` (direct manual link — takes priority over any tag), OR
- *   2) `!tx.planned_expense_id` AND `plan.linked_tag` matches one of the transaction's tags/category (case-insensitive).
+ * - Pass 1 (Direct link): `tx.planned_expense_id === plan.id` claims the tx exclusively for that plan.
+ * - Pass 2 (Tag auto-match, claim-once): plans are processed chronologically (`created_at` ascending);
+ *   an unclaimed tx matches if `linked_tag` mode is `'month'` (whole month) or `'since'` (`txDate >= sinceDate`).
+ *   Mode `'label'` is a visual badge only and never auto-pulls transactions.
  * - `remainingUah`:
  *   - if `plan.is_paid === true` -> 0 (manually closed envelope releases any remaining limit)
  *   - else -> `Math.max(0, limitUah - spentUah)`
@@ -145,54 +233,81 @@ export function computePlannedEnvelopesMap(params: {
   // Pre-group expense transactions by YYYY-MM
   const txByMonth = new Map<string, Array<{
     tx: (typeof transactions)[number]
+    dateIso: string
     amountUah: number
     tags: Set<string>
   }>>()
 
   for (const tx of transactions) {
     if (tx.type !== 'expense') continue
-    const monthKey = String(tx.occurred_at || '').slice(0, 7)
+    const dateIso = String(tx.occurred_at || '').slice(0, 10)
+    const monthKey = dateIso.slice(0, 7)
     if (!monthKey || monthKey.length !== 7) continue
 
     const amountUah = Math.max(0, Number(getTxUah(tx)) || 0)
     const tags = extractTransactionTags(tx, catNameMap)
     const bucket = txByMonth.get(monthKey)
+    const rec = { tx, dateIso, amountUah, tags }
     if (bucket) {
-      bucket.push({ tx, amountUah, tags })
+      bucket.push(rec)
     }
     else {
-      txByMonth.set(monthKey, [{ tx, amountUah, tags }])
+      txByMonth.set(monthKey, [rec])
     }
   }
 
-  for (const plan of plannedExpenses) {
-    const limitUah = Math.max(0, Math.round(toUah(Number(plan.amount) || 0, plan.currency || 'UAH')))
-    const linkedTagClean = plan.linked_tag ? String(plan.linked_tag).trim().replace(/^#+/, '') : null
-    const linkedTagNorm = normalizeEnvelopeTag(linkedTagClean)
+  // Process oldest plans first so earlier envelopes claim old receipts before newer ones
+  const sortedPlans = plannedExpenses.slice().sort((a, b) =>
+    String(a.created_at || '').localeCompare(String(b.created_at || '')),
+  )
+
+  const matchedByPlanId = new Map<string, LinkedEnvelopeTransaction[]>()
+  const spentRawByPlanId = new Map<string, number>()
+  const claimedTxIds = new Set<string>()
+
+  for (const plan of sortedPlans) {
+    matchedByPlanId.set(plan.id, [])
+    spentRawByPlanId.set(plan.id, 0)
+  }
+
+  // Pass 1: Direct manual links (`tx.planned_expense_id === plan.id`) take absolute priority
+  for (const plan of sortedPlans) {
     const monthBucket = txByMonth.get(plan.month) || []
-
-    const matched: LinkedEnvelopeTransaction[] = []
-    let spentRaw = 0
-
     for (const entry of monthBucket) {
+      if (entry.tx.planned_expense_id === plan.id) {
+        claimedTxIds.add(entry.tx.id)
+        spentRawByPlanId.set(plan.id, (spentRawByPlanId.get(plan.id) || 0) + entry.amountUah)
+        matchedByPlanId.get(plan.id)!.push({
+          id: entry.tx.id,
+          title: entry.tx.merchant || entry.tx.description || 'Витрата',
+          merchant: entry.tx.merchant || null,
+          description: entry.tx.description || '',
+          occurred_at: entry.tx.occurred_at,
+          amount: Number(entry.tx.amount) || 0,
+          currency: entry.tx.currency || 'UAH',
+          amountUah: Math.round(entry.amountUah),
+          matchedBy: 'direct',
+        })
+      }
+    }
+  }
+
+  // Pass 2: Tag auto-matching (claim-once per transaction, respecting `mode: 'month' | 'since' | 'label'`)
+  for (const plan of sortedPlans) {
+    const parsed = parseLinkedTag(plan.linked_tag)
+    if (!parsed.normTag || parsed.mode === 'label') continue
+
+    const monthBucket = txByMonth.get(plan.month) || []
+    for (const entry of monthBucket) {
+      if (claimedTxIds.has(entry.tx.id)) continue
       const directId = entry.tx.planned_expense_id || null
-      // Ignore direct links pointing to another existing plan
-      if (directId && directId !== plan.id && validPlanIds.has(directId)) {
-        continue
-      }
+      if (directId && validPlanIds.has(directId)) continue
 
-      let matchedBy: 'direct' | 'tag' | null = null
-      if (directId === plan.id) {
-        matchedBy = 'direct'
-      }
-      else if (!directId && linkedTagNorm && entry.tags.has(linkedTagNorm)) {
-        matchedBy = 'tag'
-      }
+      if (!doesTransactionMatchPlanTag(entry.dateIso, entry.tags, plan.linked_tag)) continue
 
-      if (!matchedBy) continue
-
-      spentRaw += entry.amountUah
-      matched.push({
+      claimedTxIds.add(entry.tx.id)
+      spentRawByPlanId.set(plan.id, (spentRawByPlanId.get(plan.id) || 0) + entry.amountUah)
+      matchedByPlanId.get(plan.id)!.push({
         id: entry.tx.id,
         title: entry.tx.merchant || entry.tx.description || 'Витрата',
         merchant: entry.tx.merchant || null,
@@ -201,17 +316,26 @@ export function computePlannedEnvelopesMap(params: {
         amount: Number(entry.tx.amount) || 0,
         currency: entry.tx.currency || 'UAH',
         amountUah: Math.round(entry.amountUah),
-        matchedBy,
+        matchedBy: 'tag',
       })
     }
+  }
 
-    matched.sort((a, b) => new Date(b.occurred_at).getTime() - new Date(a.occurred_at).getTime())
-
-    const spentUah = Math.round(spentRaw)
+  for (const plan of plannedExpenses) {
+    const parsed = parseLinkedTag(plan.linked_tag)
+    const limitUah = Math.max(0, Math.round(toUah(Number(plan.amount) || 0, plan.currency || 'UAH')))
+    const matched = (matchedByPlanId.get(plan.id) || []).sort(
+      (a, b) => new Date(b.occurred_at).getTime() - new Date(a.occurred_at).getTime(),
+    )
+    const spentUah = Math.round(spentRawByPlanId.get(plan.id) || 0)
     const remainingUah = plan.is_paid ? 0 : Math.max(0, limitUah - spentUah)
     const overspentUah = !plan.is_paid && spentUah > limitUah ? spentUah - limitUah : 0
     const progressPct = limitUah > 0 ? Math.min(100, Math.round((spentUah / limitUah) * 100)) : 0
-    const isEnvelope = Boolean(linkedTagClean || spentUah > 0 || matched.length > 0)
+    const isEnvelope = Boolean(
+      (parsed.tag && parsed.mode !== 'label')
+      || spentUah > 0
+      || matched.length > 0,
+    )
     const isFullySpent = !plan.is_paid && limitUah > 0 && spentUah >= limitUah
 
     result.set(plan.id, {
@@ -223,7 +347,9 @@ export function computePlannedEnvelopesMap(params: {
       progressPct,
       isEnvelope,
       isFullySpent,
-      linkedTag: linkedTagClean || null,
+      linkedTag: parsed.tag,
+      linkedTagMode: parsed.mode,
+      linkedTagSinceDate: parsed.sinceDate,
       transactions: matched,
     })
   }
